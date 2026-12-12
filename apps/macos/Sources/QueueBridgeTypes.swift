@@ -21,13 +21,13 @@ struct VideoTransform: Codable, Equatable, Sendable {
     static let identity = VideoTransform()
     var isIdentity: Bool { self == .identity }
 }
-struct VisibleContentRect: Codable, Sendable {
+struct VisibleContentRect: Codable, Equatable, Sendable {
     let x: Int
     let y: Int
     let width: Int
     let height: Int
 }
-struct TranscodePlan: Codable, Sendable {
+struct TranscodePlan: Codable, Equatable, Sendable {
     let profile: String
     let contentWidth: Int
     let contentHeight: Int
@@ -68,24 +68,25 @@ struct TranscodePlan: Codable, Sendable {
     }
 }
 enum QueueMediaRequest: Encodable, Sendable {
-    case trim(source: URL, destination: URL, range: MediaRange, strategy: ExportStrategy)
+    case trim(source: URL, destination: URL, range: MediaRange, strategy: ExportStrategy, packetCheck: Bool = false)
     case transcode(source: URL, destination: URL, range: MediaRange?, preset: TranscodePreset, audio: AudioSelection, videoTransform: VideoTransform?)
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, operation, source, destination, range, strategy, profile
-        case streamSelection, allowReencodeFallback, audioSelection, videoTransform
+        case copyValidation, streamSelection, allowReencodeFallback, audioSelection, videoTransform
     }
     private struct Location: Encodable { let uri: String }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(0, forKey: .schemaVersion)
         switch self {
-        case let .trim(source, destination, range, strategy):
+        case let .trim(source, destination, range, strategy, packetCheck):
             guard strategy.transcodePreset == nil else { throw BridgeError(code: -1, operation: "trim_strategy") }
             try c.encode("trim", forKey: .operation)
             try c.encode(Location(uri: source.absoluteString), forKey: .source)
             try c.encode(Location(uri: destination.absoluteString), forKey: .destination)
             try c.encode(range, forKey: .range)
+            if packetCheck && strategy == .streamCopyV1 { try c.encode("packets_v1", forKey: .copyValidation) }
             try c.encode(strategy.wireStrategy, forKey: .strategy)
             try c.encodeIfPresent(strategy.profile, forKey: .profile)
             try c.encode("all_supported", forKey: .streamSelection)
@@ -117,7 +118,7 @@ struct QueueControlResponse: Codable, Sendable {
     let clearedCount: Int?
     let errors: [QueueRejection]?
 }
-struct QueueJobSummary: Codable, Sendable {
+struct QueueJobSummary: Codable, Equatable, Sendable {
     let jobId: String
     let operation: String
     let state: String
@@ -130,7 +131,7 @@ struct QueueJobSummary: Codable, Sendable {
     let createdSequence: UInt64
     let transcodePlan: TranscodePlan?
 }
-struct QueueResources: Codable, Sendable {
+struct QueueResources: Codable, Equatable, Sendable {
     let scope: String
     let reservedStorageBytes: UInt64
     let estimatedRetainedPlanBytes: UInt64
@@ -140,11 +141,12 @@ struct QueueResources: Codable, Sendable {
     let globalEstimatedRetainedPlanBytes: UInt64
     let globalQuarantined: Bool
 }
-struct QueueSnapshot: Codable, Sendable {
+struct QueueSnapshot: Codable, Equatable, Sendable {
     let schemaVersion: Int
     let operation: String
     let queuedJobIds: [String]
     let runningJobId: String?
+    var copyPhase: String? = nil
     let activeCount: Int
     let queueCapacity: Int
     let historyLimit: Int

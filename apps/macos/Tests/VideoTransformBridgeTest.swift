@@ -1,6 +1,6 @@
 import Foundation
-struct JobFailure: Codable, Sendable { let code: String; let message: String }
-struct MediaRange: Codable, Sendable { let startUs: Int64; let endUs: Int64 }
+struct JobFailure: Codable, Equatable, Sendable { let code: String; let message: String }
+struct MediaRange: Codable, Equatable, Sendable { let startUs: Int64; let endUs: Int64 }
 struct MediaStream: Sendable { let codecType: String; let width: Int?; let height: Int? }
 struct MediaInfo: Sendable { let streams: [MediaStream] }
 struct BridgeError: Error { let code: Int; let operation: String }

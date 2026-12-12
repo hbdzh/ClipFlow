@@ -174,6 +174,9 @@ func runWorkspaceSelfTest() async throws -> WorkspaceSelfTestReport {
             case "range":
                 guard let start = action.startUs, let end = action.endUs else { throw CheckFailure(message: "Range action requires start_us/end_us") }
                 model.startText = timeText(start); model.endText = timeText(end)
+            case "copy-check":
+                guard let choice = action.value, ["packets", "deep"].contains(choice) else { throw CheckFailure(message: "Unknown copy check") }
+                model.deepCopyCheck = choice == "deep"
             case "mode":
                 guard let raw = action.value, let mode = ExportStrategy(rawValue: raw), mode != .legacyStreamCopy else { throw CheckFailure(message: "Workspace supports streamCopyV1 or accurateReencode") }
                 model.strategy = mode

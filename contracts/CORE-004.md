@@ -97,3 +97,11 @@ items为1..32个既有trim或新transcode请求；不含probe/mock/嵌套控制�
 新增transcode入口和`core004-session CONFIG_FILE` JSONL会话，使用同一Engine；会话的submit(request)/snapshot(job_id)/cancel(job_id)/wait(job_id)/close只是薄调用，不能客户端自造排程器。close在仍有非终态/清理未确认时BUSY且保留engine，调用者cancel/poll后重试；EOF/超长行不是成功close，RAII仍实际回收。wrapper JSONL行同样最多65536字节，超长不得重解释尾部为新命令。CLI具体参数/响应见其README与真实命令证据。
 
 先新增契约成功/失败与旧请求兼容测试，再实现。独立QA验收P01/P02横竖/小尺寸/取整、0/1/2音轨及源索引、32/33/坏项原子性、幂等/重排/重试/回收、接收后竞争混合结果、跨engine单重执行、真实PID/staging取消/超时/关闭与空间不足、旧准确/流复制/ABI回归。仅运行过的本机Core/CLI/C ABI可报通过；MAC-003界面、Intel/Windows/HarmonyOS/硬件编码/主观/最大负载未测项保留。
+
+## 可选长录屏扩展
+
+详见 [ADR 0031](../docs/adr/0031-long-media.md)。`media_backend.long_copy_enabled` 为可选布尔，默认关闭，开启时要求 CORE-003 和 CORE-004。能力由 `features.long_copy_v1.available` 和 `range_limit="source_duration"` 声明。扩展模式的长视频探测可省略 `video_frame_count` 和 `video_cfr_rate`，此时不能假定精确帧网格。启用扩展且轨道时间可信时，超过 60 秒的源视频使用扩展流复制校验，至 600 秒（含）仍保留原有精确剪辑和转码能力。预检检查布局和空间，执行时验证关键帧和文件末尾。超过 600 秒时 `media_info.long_copy_max_range_us` 为源视频时长。此时仅允许 `mp4_h264_copy_v1` 快速剪辑，选区可以覆盖整段视频。边界按关键帧向外对齐，末段可延伸到已确认的文件结尾，允许 VFR 和未声明像素宽高比。成功结果使用 `validation.long_copy_scope_verified=true`，与原 `core003_scope_verified=true` 互斥。旧客户端应保持开关关闭。
+
+## 可选流复制包校验
+
+见 [ADR 0032](../docs/adr/0032-packet-copy.md)。当 `features.packet_copy_v1.available` 为真时，队列的 `trim` 请求可在 `stream_copy` 和 `mp4_h264_copy_v1` 下指定 `copy_validation="packets_v1"`。其他策略或未知值拒绝。省略时保留原逐帧校验。包校验成功时 `validation` 包含 `long_copy_scope_verified=true`、`edges_decoded=true` 和正整数 `verified_video_packets`，并明确 `complete_source_frame_sequence=false`、`decode_all_streams=false`、`verified_video_frames=0`。压缩包及时间戳证据仍必需。若采用完整检查则返回原完整证据。队列快照的可选 `copy_phase` 为 `checking_source`、`copying`、`verifying` 或空值。

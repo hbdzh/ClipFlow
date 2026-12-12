@@ -47,8 +47,13 @@ final class PreviewController: ObservableObject {
     private var activeGenerator: AVAssetImageGenerator?
     private var timelineGenerator: AVAssetImageGenerator?
     private var imageRequests = 0
+    private var pendingReplay: Task<Void, Never>?
+    private var seekRevision: UInt64 = 0
+    private var pendingPosition: Int64?
+    private var scrubTask: Task<Void, Never>?
 
     func clear() {
+        cancelPendingPlayback()
         generation = UUID()
         activeAsset?.cancelLoading()
         activeGenerator?.cancelAllCGImageGeneration()
@@ -86,6 +91,11 @@ final class PreviewController: ObservableObject {
         return converted.value
     }
 
+    func markUnavailable(_ message: String) {
+        status = "系统预览不可用：\(message)"
+        diagnostics.status = status
+    }
+
     func load(url: URL, media: MediaInfo) async throws {
         clear()
         loadingCount += 1
@@ -115,7 +125,10 @@ final class PreviewController: ObservableObject {
             throw CheckFailure(message: "预览暂不支持变速或与 Core 不一致的编辑时间线；导出支持由 Core 判断。")
         }
         let (durationDifference, durationOverflow) = try micros(targetDuration).subtractingReportingOverflow(media.durationUs)
-        guard !durationOverflow, durationDifference.magnitude <= 1 else {
+        // A container timeline can end one display frame away from the
+        // player edit. Keep the strict check for decoded timelines and audio.
+        let tolerance: UInt64 = hasVideo && media.videoFrameCount == nil ? 50_000 : 1
+        guard !durationOverflow, durationDifference.magnitude <= tolerance else {
             throw CheckFailure(message: "预览暂不支持与 Core 时长不一致的编辑时间线；导出支持由 Core 判断。")
         }
         let offset = try micros(segment.timeMapping.target.start)
@@ -200,10 +213,12 @@ final class PreviewController: ObservableObject {
                 let converted = CMTimeConvertScale(time, timescale: 1_000_000, method: .roundTowardZero)
                 guard converted.isNumeric else { return }
                 let raw = converted.value
-                self.positionUs = self.normalizedPosition(raw)
+                let position = self.normalizedPosition(raw)
+                if self.positionUs != position { self.positionUs = position }
                 if self.player.rate > 0 { self.diagnostics.playbackObserved = true }
                 if raw >= self.endItemUs { self.player.pause() }
-                self.playing = self.player.rate > 0
+                let active = self.player.rate > 0
+                if self.playing != active { self.playing = active }
             }
         }
         try await seek(normalizedUs: 0)
@@ -243,6 +258,7 @@ final class PreviewController: ObservableObject {
         return itemUs - timelineOffsetUs
     }
     func shutdown() async throws {
+        cancelPendingPlayback()
         generation = UUID()
         let token = generation
         player.pause(); playing = false
@@ -261,6 +277,35 @@ final class PreviewController: ObservableObject {
         guard generation == token else { return }
         clear()
     }
+    private func cancelPendingPlayback() {
+        pendingReplay?.cancel()
+        pendingReplay = nil
+        scrubTask?.cancel()
+        scrubTask = nil
+        pendingPosition = nil
+        seekRevision &+= 1
+        player.currentItem?.cancelPendingSeeks()
+    }
+
+    // Keep at most one precise AVFoundation seek in flight and the latest
+    // requested position. Older drag events never seek a newly selected file.
+    func scrub(to position: Int64) {
+        guard ready else { return }
+        pendingReplay?.cancel()
+        pendingReplay = nil
+        pendingPosition = position
+        guard scrubTask == nil else { return }
+        let token = generation
+        scrubTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { if !Task.isCancelled, generation == token { scrubTask = nil } }
+            while !Task.isCancelled, generation == token, let position = pendingPosition {
+                pendingPosition = nil
+                try? await seek(normalizedUs: position)
+            }
+        }
+    }
+
     func seek(normalizedUs: Int64) async throws {
         let bounded = max(0, min(durationUs, normalizedUs))
         try await seek(normalizedTime: CMTime(value: bounded, timescale: 1_000_000), diagnosticUs: bounded)
@@ -280,8 +325,11 @@ final class PreviewController: ObservableObject {
         let raw = CMTimeAdd(CMTime(value: timelineOffsetUs, timescale: 1_000_000), normalizedTime)
         guard raw.isNumeric else { throw CheckFailure(message: "预览时间超出范围。") }
         let token = generation
+        seekRevision &+= 1
+        let revision = seekRevision
         let completed = await player.seek(to: raw, toleranceBefore: .zero, toleranceAfter: .zero)
         guard token == generation, ready else { throw CheckFailure(message: "预览定位所属媒体已关闭或切换。") }
+        guard revision == seekRevision, !Task.isCancelled else { throw CancellationError() }
         let observed = try micros(player.currentTime())
         diagnostics.seekCompleted = completed
         diagnostics.seekNormalizedUs = diagnosticUs
@@ -313,17 +361,24 @@ final class PreviewController: ObservableObject {
     }
     func togglePlayback() {
         guard ready else { return }
-        if player.rate > 0 { player.pause(); playing = false }
-        else if positionUs >= durationUs {
+        if pendingReplay != nil || player.rate > 0 || playing { pause(); return }
+        if positionUs >= durationUs {
             let token = generation
-            Task {
+            pendingReplay = Task { @MainActor [weak self] in
+                guard let self, !Task.isCancelled, token == generation else { return }
+                defer { if !Task.isCancelled, token == generation { pendingReplay = nil } }
                 do { try await seek(normalizedUs: 0) } catch { return }
-                guard token == generation, ready else { return }
+                guard !Task.isCancelled, token == generation, ready else { return }
                 player.play(); playing = true
             }
         } else { player.play(); playing = true }
     }
-    func pause() { player.pause(); playing = false }
+    func pause() {
+        pendingReplay?.cancel()
+        pendingReplay = nil
+        player.pause()
+        if playing { playing = false }
+    }
 }
 
 struct NativePreview: NSViewRepresentable {
@@ -336,5 +391,7 @@ struct NativePreview: NSViewRepresentable {
         view.showsFullScreenToggleButton = true
         return view
     }
-    func updateNSView(_ view: AVPlayerView, context: Context) { view.player = player }
+    func updateNSView(_ view: AVPlayerView, context: Context) {
+        if view.player !== player { view.player = player }
+    }
 }

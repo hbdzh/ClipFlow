@@ -41,23 +41,23 @@ import Foundation
     private var sourceScopeActive = false
     private var generation = UUID()
     private var waveformGeneration = UUID()
-    private var loads = 0
     private var stopping = false
     private var ticker: Task<Void, Never>?
 
     func toggle(_ stem: Stem, directory: URL) async {
         guard !stopping, !loading else { return }
         selected = stem
-        if playing == stem { player.pause(); playing = nil; return }
-        loading = true; loads += 1
-        defer { loads -= 1; loading = loads > 0 }
+        if playing == stem { pause(); return }
+        samplePosition()
+        loading = true
+        defer { loading = false }
         let token = UUID(); generation = token; issue = nil
         do {
             let url = directory.appendingPathComponent(stem.filename)
-            if loadedURL != url {
+            if loadedURL != url || player.currentItem?.status == .failed {
                 player.pause(); playing = nil; isMixPlaying = false; isSourcePlaying = false
                 activeAsset?.cancelLoading(); player.replaceCurrentItem(with: nil)
-                releaseSourceScope()
+                releaseSourceScope(); loadedURL = nil
                 mixAssets = []; mixTracks = [:]; mixDirectory = nil
                 let asset = AVURLAsset(url: url); activeAsset = asset
                 let playable = try await asset.load(.isPlayable)
@@ -83,17 +83,9 @@ import Foundation
                 }
                 try await Task.sleep(for: .milliseconds(50))
             }
+            guard generation == token, !stopping else { return }
             playing = stem
-            ticker?.cancel()
-            ticker = Task { @MainActor [weak self] in
-                while !Task.isCancelled {
-                    do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
-                    guard let self, self.generation == token else { return }
-                    let value = self.player.currentTime().seconds
-                    if value.isFinite { self.seconds = value }
-                    if self.player.timeControlStatus == .paused { self.playing = nil }
-                }
-            }
+            startTicker(token: token)
         } catch {
             guard generation == token else { return }
             player.pause(); playing = nil; issue = error.localizedDescription
@@ -104,12 +96,13 @@ import Foundation
     /// controls affect audition only; they do not alter the exported WAVs.
     func toggleMix(directory: URL) async {
         guard !stopping, !loading else { return }
-        if isMixPlaying { player.pause(); isMixPlaying = false; return }
-        loading = true; loads += 1
-        defer { loads -= 1; loading = loads > 0 }
+        if isMixPlaying { pause(); return }
+        samplePosition()
+        loading = true
+        defer { loading = false }
         let token = UUID(); generation = token; issue = nil
         do {
-            if mixDirectory != directory || mixTracks.count != 2 {
+            if mixDirectory != directory || mixTracks.count != 2 || player.currentItem?.status == .failed {
                 player.pause(); playing = nil; isMixPlaying = false; isSourcePlaying = false; loadedURL = nil
                 activeAsset?.cancelLoading(); activeAsset = nil
                 player.replaceCurrentItem(with: nil); releaseSourceScope()
@@ -161,17 +154,9 @@ import Foundation
                 }
                 try await Task.sleep(for: .milliseconds(50))
             }
+            guard generation == token, !stopping else { return }
             playing = nil; isMixPlaying = true
-            ticker?.cancel()
-            ticker = Task { @MainActor [weak self] in
-                while !Task.isCancelled {
-                    do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
-                    guard let self, self.generation == token else { return }
-                    let value = self.player.currentTime().seconds
-                    if value.isFinite { self.seconds = value }
-                    if self.player.timeControlStatus == .paused { self.isMixPlaying = false }
-                }
-            }
+            startTicker(token: token)
         } catch {
             guard generation == token else { return }
             player.pause(); playing = nil; isMixPlaying = false; issue = error.localizedDescription
@@ -183,10 +168,11 @@ import Foundation
     func toggleSource(url: URL) async {
         guard !stopping, !loading else { return }
         if isSourcePlaying && loadedSourceURL == url {
-            player.pause(); isSourcePlaying = false; return
+            pause(); return
         }
-        loading = true; loads += 1
-        defer { loads -= 1; loading = loads > 0 }
+        samplePosition()
+        loading = true
+        defer { loading = false }
         let token = UUID(); generation = token; issue = nil
         do {
             if loadedSourceURL != url {
@@ -219,17 +205,9 @@ import Foundation
                 }
                 try await Task.sleep(for: .milliseconds(50))
             }
+            guard generation == token, !stopping else { return }
             playing = nil; isMixPlaying = false; isSourcePlaying = true
-            ticker?.cancel()
-            ticker = Task { @MainActor [weak self] in
-                while !Task.isCancelled {
-                    do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
-                    guard let self, self.generation == token else { return }
-                    let value = self.player.currentTime().seconds
-                    if value.isFinite { self.seconds = value }
-                    if self.player.timeControlStatus == .paused { self.isSourcePlaying = false }
-                }
-            }
+            startTicker(token: token)
         } catch {
             guard generation == token else { return }
             player.pause(); player.replaceCurrentItem(with: nil)
@@ -238,10 +216,18 @@ import Foundation
         }
     }
 
-    func seek(to value: Double) async {
-        guard !stopping, !loading, player.currentItem != nil, duration > 0, value.isFinite else { return }
+    func seek(to value: Double, unloadedDuration: Double = 0) async {
+        guard !stopping, !loading, value.isFinite else { return }
+        guard player.currentItem != nil, duration > 0 else {
+            if unloadedDuration.isFinite, unloadedDuration > 0 {
+                seconds = min(max(value, 0), unloadedDuration)
+            }
+            return
+        }
+        let token = generation
         let target = min(max(value, 0), duration)
-        await player.seek(to: CMTime(seconds: target, preferredTimescale: 44100), toleranceBefore: .zero, toleranceAfter: .zero)
+        let completed = await player.seek(to: CMTime(seconds: target, preferredTimescale: 44100), toleranceBefore: .zero, toleranceAfter: .zero)
+        guard completed, token == generation, !stopping else { return }
         let actual = player.currentTime().seconds
         if actual.isFinite { seconds = actual }
     }
@@ -249,6 +235,42 @@ import Foundation
     private func releaseSourceScope() {
         if sourceScopeActive { sourceScopeURL?.stopAccessingSecurityScopedResource() }
         sourceScopeURL = nil; sourceScopeActive = false; loadedSourceURL = nil
+    }
+
+    private func samplePosition() {
+        guard player.currentItem != nil else { return }
+        let value = player.currentTime().seconds
+        if value.isFinite, value != seconds { seconds = value }
+    }
+
+    private func startTicker(token: UUID) {
+        ticker?.cancel()
+        ticker = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+                guard let self, generation == token, !stopping else { return }
+                samplePosition()
+                if player.timeControlStatus == .paused {
+                    playing = nil; isMixPlaying = false; isSourcePlaying = false
+                    ticker = nil
+                    return
+                }
+            }
+        }
+    }
+
+    func pause() {
+        // A tab switch must not invalidate stop() while it drains asset loads.
+        guard !stopping else { return }
+        generation = UUID(); ticker?.cancel(); ticker = nil
+        player.pause()
+        samplePosition()
+        playing = nil; isMixPlaying = false; isSourcePlaying = false
+    }
+    func toggleCurrent(source: URL?, directory: URL?) async {
+        if let directory, mixDirectory == directory { await toggleMix(directory: directory) }
+        else if let directory, loadedURL != nil { await toggle(selected, directory: directory) }
+        else if let source { await toggleSource(url: source) }
     }
 
     func setMuted(_ value: Bool, for stem: Stem) {
@@ -275,18 +297,19 @@ import Foundation
     }
 
     func loadWaveforms(directory: URL) async {
+        guard !stopping else { return }
         while waveformLoading {
             guard !stopping, !Task.isCancelled else { return }
             do { try await Task.sleep(for: .milliseconds(20)) } catch { return }
         }
         guard !stopping, !Task.isCancelled else { return }
         if waveformDirectory == directory && waveforms.count == 2 { return }
-        waveformLoading = true; waveformIssue = nil; waveforms = [:]; loads += 1
+        waveformLoading = true; waveformIssue = nil; waveforms = [:]
         let token = waveformGeneration
         let urls = Stem.allCases.map { directory.appendingPathComponent($0.filename) }
         let task = Task.detached(priority: .utility) { try StemWaveforms.read(urls: urls) }
         waveformTask = task
-        defer { loads -= 1; waveformLoading = false; waveformTask = nil }
+        defer { waveformLoading = false; waveformTask = nil }
         do {
             let values = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
             guard waveformGeneration == token, !stopping, !Task.isCancelled, values.count == 2 else { return }
@@ -308,7 +331,7 @@ import Foundation
         }
         guard !stopping, !Task.isCancelled else { return }
         if sourceWaveformURL == url && !sourceWaveform.isEmpty { return }
-        sourceWaveformLoading = true; sourceWaveformIssue = nil; sourceWaveform = []; loads += 1
+        sourceWaveformLoading = true; sourceWaveformIssue = nil; sourceWaveform = []
         let token = waveformGeneration
         let task = Task.detached(priority: .utility) {
             let scoped = url.startAccessingSecurityScopedResource()
@@ -316,7 +339,7 @@ import Foundation
             return try StemWaveforms.read(urls: [url])
         }
         sourceWaveformTask = task
-        defer { loads -= 1; sourceWaveformLoading = false; sourceWaveformTask = nil }
+        defer { sourceWaveformLoading = false; sourceWaveformTask = nil }
         do {
             let values = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
             guard waveformGeneration == token, !stopping, !Task.isCancelled, let values = values.first else { return }
@@ -336,7 +359,9 @@ import Foundation
         waveformTask?.cancel(); sourceWaveformTask?.cancel()
         ticker?.cancel(); ticker = nil
         let deadline = ContinuousClock.now + .seconds(5)
-        while loads > 0 {
+        // Playback and waveform reads finish independently. Only shutdown
+        // needs to wait for all three operations to release their files.
+        while loading || waveformLoading || sourceWaveformLoading {
             guard ContinuousClock.now < deadline else {
                 throw CheckFailure(message: "试听停止尚未确认，已保留结果和文件访问。")
             }

@@ -1,8 +1,18 @@
 # MAC-005 开发包依赖和模型许可复核
 
+## ClipFlow 0.1 · 2026-12-12
+
+本次决定仅适用于 GitHub [v0.1](https://github.com/hbdzh/ClipFlow/releases/tag/v0.1) 的 macOS 27.0+ Apple Silicon DMG，按开发版公开提供。下方旧记录仅适用于当时的构建。完整下载包括 DMG、对应媒体工具源码和 SHA256SUMS。更换组件需要重新核对来源与许可。
+
+- 应用使用 App Sandbox 和 ad-hoc 签名，未经 Apple 公证。系统可能阻止打开。仅处理可信本地文件，保留原始素材。暂未完成全量 GUI、其他系统版本及 x264 所有异常路径验证。安装时将应用拖到“应用程序”，更换版本前退出并保留原应用副本。
+- FFmpeg 7.1.5 与 ffprobe 使用 GPL 配置，静态包含 x264 31e19f92（五个补丁，修改至 2026-11-16）。应用通过独立进程调用。按 GPL v2 或更高版本提供相应工具源码，见同一发布页的 ClipFlow-0.1-FFmpeg-x264-source.zip。包含两个上游源码归档、补丁、构建脚本和许可。来源 https://ffmpeg.org/releases/ 和 https://code.videolan.org/videolan/x264 。软件按原样提供，不附担保。
+- ONNX Runtime 1.22.1（Microsoft，MIT，提交 89746dc19a0a1ae59ebf4b16df9acab8f99f3925）使用 CPU 动态库。保留 std::bit_cast 补丁和第三方声明，打包时将诊断字符串中的构建目录改为等长通用路径。静态依赖清单及 MPL 涉及的源码在 Contents/Resources/licenses/onnxruntime-1.22.1/static-dependencies 下。
+- [UMX-HQ](https://zenodo.org/records/3370489) 人声权重与 [MixDirective ONNX 转换图](https://huggingface.co/MixDirective/open-unmix-umxhq-vocals-onnx/tree/e06097d3193a4c3168b5ddd2a479a680b1176c16) 按 MIT 声明随附，版权归 Inria。八个子图由 core/native-ai-worker/tools/prepare_graphs.py 生成。模型许可不涵盖用户素材。
+- 应用包 Contents/Resources/licenses 提供许可正文、Rust 依赖清单和修改说明。此技术复核不对编解码专利、各地区商用或其他渠道作出授权保证。
+
 日期：2026-11-13。范围：macOS arm64 受控开发候选，以及最终开发包中实际使用的组件；不是法律意见。原版实验环境的许可审查仍见 AI-001 发行候选复核。
 
-## 当前结论
+## 2026-11-13 开发包结论
 
 **受控本机开发：有条件允许；对外提供安装包或正式发行：NO_GO。** 依赖是否可以放入内部开发包，应以本报告明确的来源、实际包内文件、许可材料及使用边界为条件；开发包和测试成功不等于许可已闭合。特别是 FFmpeg/x264 的 GPL 方案需要明确适用义务、完整对应源码与依赖材料以及组织选择的发布方式；不因为进程隔离就断言整个产品的许可证结论。模型训练数据、编解码专利、签名/渠道限制与开源软件许可是不同问题。后续需对实际交付工件完成文件级复核及独立许可决定。
 

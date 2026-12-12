@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import AVFoundation
 import Foundation
 
@@ -14,6 +15,7 @@ struct AISeparationSelfTestReport: Encodable {
     let separationSucceeded: Bool
     let vocalsPlayback: AIPlaybackCheck
     let accompanimentPlayback: AIPlaybackCheck
+    let auditionButtonsChecked: Bool?
     let exportSucceeded: Bool
     let cancellationRequestedWhileRunning: Bool
     let cancellationStatus: String
@@ -59,6 +61,10 @@ func runAISeparationSelfTest() async throws -> AISeparationSelfTestReport {
         throw CheckFailure(message: "AI self-test requires absolute --ai-source, --ai-cancel-source and --ai-export")
     }
     let model = AISeparationModel()
+    let restoreDeadline = ContinuousClock.now + .seconds(30)
+    while model.isRestoringComponents && ContinuousClock.now < restoreDeadline {
+        try await Task.sleep(for: .milliseconds(25))
+    }
     guard model.configurationReady else { throw CheckFailure(message: "AI self-test components are not configured") }
     await model.importSource(source)
     let imported = model.sourceURL == source
@@ -70,6 +76,10 @@ func runAISeparationSelfTest() async throws -> AISeparationSelfTestReport {
     let emptyPlayback = AIPlaybackCheck(playable: false, reachedPlaying: false, advancedSeconds: 0)
     let vocals = if let result { await checkPlayback(result.appendingPathComponent("vocals.wav")) } else { emptyPlayback }
     let accompaniment = if let result { await checkPlayback(result.appendingPathComponent("accompaniment.wav")) } else { emptyPlayback }
+    let exerciseButtons = args.contains("--exercise-buttons")
+    if let result, exerciseButtons {
+        try await checkAuditionButtons(model, source: source, directory: result)
+    }
     if succeeded { await model.export(to: destination) }
     let exported = model.status == "两条音轨已导出。" && model.issue == nil
     await model.importSource(longSource)
@@ -86,10 +96,91 @@ func runAISeparationSelfTest() async throws -> AISeparationSelfTestReport {
     let cancelled = cancellationStatus == "已取消。" && model.resultDirectory == nil
     let issue = model.issue
     try await model.shutdown()
-    return AISeparationSelfTestReport(passed: imported && succeeded && exported && running && cancelled,
+    let played = [vocals, accompaniment].allSatisfy { $0.playable && $0.reachedPlaying && $0.advancedSeconds > 0.1 }
+    return AISeparationSelfTestReport(passed: imported && succeeded && played && exported && running && cancelled,
         imported: imported, separationSucceeded: succeeded, vocalsPlayback: vocals,
-        accompanimentPlayback: accompaniment, exportSucceeded: exported,
+        accompanimentPlayback: accompaniment, auditionButtonsChecked: exerciseButtons ? result != nil : nil,
+        exportSucceeded: exported,
         cancellationRequestedWhileRunning: running, cancellationStatus: cancellationStatus,
         cancelledWithoutResult: cancelled, separationIssue: separationIssue,
         separationFailure: separationFailure, issue: issue)
+}
+
+
+// Drive the actual SwiftUI controls while both background waveform jobs are
+// active. Direct AVPlayer tests cannot detect a disabled transport.
+@MainActor
+private func checkAuditionButtons(_ model: AISeparationModel, source: URL, directory: URL) async throws {
+    let audition = model.audition
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 920, height: 740),
+                          styleMask: [.titled], backing: .buffered, defer: false)
+    let view = NSHostingView(rootView: StudioAudioContent(model: model, audition: audition))
+    window.contentView = view
+    window.makeKeyAndOrderFront(nil)
+    defer { window.orderOut(nil) }
+    func find(_ view: NSView, _ id: String) -> AuditionTestMarker.Marker? {
+        if let marker = view as? AuditionTestMarker.Marker, marker.identifier?.rawValue == id, !marker.isHiddenOrHasHiddenAncestor, !marker.visibleRect.isEmpty { return marker }
+        for child in view.subviews {
+            if let button = find(child, id) { return button }
+        }
+        return nil
+    }
+    func press(_ id: String) throws {
+        guard let button = find(view, id), button.enabled else {
+            throw CheckFailure(message: "Inaccessible or disabled control: \(id)")
+        }
+        let rect = button.convert(button.bounds, to: nil)
+        for type: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
+            guard let event = NSEvent.mouseEvent(with: type, location: CGPoint(x: rect.midX, y: rect.midY),
+                      modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                      windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1) else {
+                throw CheckFailure(message: "No mouse event")
+            }
+            window.sendEvent(event)
+        }
+    }
+    try await Task.sleep(for: .milliseconds(300))
+    async let original: Void = audition.loadSourceWaveform(url: source)
+    async let stems: Void = audition.loadWaveforms(directory: directory)
+    try await Task.sleep(for: .milliseconds(50))
+    for id in ["ai-play-source", "ai-play-mix", "ai-play-vocals", "ai-play-accompaniment"] {
+        await audition.seek(to: 0)
+        try press(id)
+        let deadline = ContinuousClock.now + .seconds(8)
+        while audition.seconds < 0.1 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let active = switch id {
+        case "ai-play-source": audition.isSourcePlaying
+        case "ai-play-mix": audition.isMixPlaying
+        case "ai-play-vocals": audition.playing == .vocals
+        default: audition.playing == .accompaniment
+        }
+        guard active, audition.seconds >= 0.1, !audition.loading else {
+            throw CheckFailure(message: "Playback failed: \(id), \(audition.issue ?? "no update")")
+        }
+        try press(id)
+        try await Task.sleep(for: .milliseconds(150))
+        guard audition.playing == nil, !audition.isMixPlaying, !audition.isSourcePlaying else {
+            throw CheckFailure(message: "Pause failed: \(id)")
+        }
+    }
+    _ = await (original, stems)
+    guard !audition.loading, audition.waveforms.count == 2, !audition.sourceWaveform.isEmpty,
+          find(view, "ai-export-mix")?.enabled == true else {
+        throw CheckFailure(message: "Waveform completion disabled transport or mix export")
+    }
+}
+
+struct AuditionTestMarker: NSViewRepresentable {
+    final class Marker: NSView {
+        var enabled = false
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+    let name: String
+    func makeNSView(context: Context) -> Marker { Marker() }
+    func updateNSView(_ view: Marker, context: Context) {
+        view.identifier = NSUserInterfaceItemIdentifier(name)
+        view.enabled = context.environment.isEnabled
+    }
 }

@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreMedia
+import Combine
 import Foundation
 
 struct CheckFailure: LocalizedError {
@@ -29,9 +30,9 @@ struct CheckFailure: LocalizedError {
         await controller.toggleMix(directory: root)
         guard let player = Mirror(reflecting: controller).children.first(where: { $0.label == "player" })?.value as? AVPlayer,
               let item = player.currentItem else { throw CheckFailure(message: "mix item unavailable: \(controller.issue ?? "unknown")") }
-        func check(_ label: String, _ vocal: Float, _ accompaniment: Float) throws {
+        @MainActor func check(_ label: String, _ vocal: Float, _ accompaniment: Float) async throws {
             let reader = try AVAssetReader(asset: item.asset)
-            let tracks = item.asset.tracks(withMediaType: .audio)
+            let tracks = try await item.asset.loadTracks(withMediaType: .audio)
             let output = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: [
                 AVFormatIDKey: kAudioFormatLinearPCM, AVLinearPCMIsFloatKey: true,
                 AVLinearPCMBitDepthKey: 32, AVLinearPCMIsNonInterleaved: false,
@@ -39,15 +40,24 @@ struct CheckFailure: LocalizedError {
             ])
             output.audioMix = item.audioMix
             guard reader.canAdd(output) else { throw CheckFailure(message: "cannot read audio mix") }
-            reader.add(output)
-            guard reader.startReading() else { throw reader.error ?? CheckFailure(message: "reader could not start") }
+            let provider = reader.outputProvider(for: output)
+            try reader.start()
             var samples: [Float] = []
-            while let buffer = output.copyNextSampleBuffer() {
-                guard let data = CMSampleBufferGetDataBuffer(buffer) else { throw CheckFailure(message: "missing sample buffer") }
-                let length = CMBlockBufferGetDataLength(data)
-                var bytes = [UInt8](repeating: 0, count: length)
-                guard CMBlockBufferCopyDataBytes(data, atOffset: 0, dataLength: length, destination: &bytes) == kCMBlockBufferNoErr else { throw CheckFailure(message: "sample copy failed") }
-                bytes.withUnsafeBytes { raw in samples.append(contentsOf: raw.bindMemory(to: Float.self)) }
+            while let payload = try await provider.next() {
+                try payload.withUnsafeSampleBuffer { buffer in
+                    guard let data = CMSampleBufferGetDataBuffer(buffer) else { throw CheckFailure(message: "missing sample buffer") }
+                    let length = CMBlockBufferGetDataLength(data)
+                    guard length > 0, length.isMultiple(of: MemoryLayout<Float>.stride),
+                          length <= (88200 - samples.count) * MemoryLayout<Float>.stride else {
+                        throw CheckFailure(message: "unexpected PCM block length")
+                    }
+                    var values = [Float](repeating: 0, count: length / MemoryLayout<Float>.stride)
+                    let result = values.withUnsafeMutableBytes { bytes in
+                        CMBlockBufferCopyDataBytes(data, atOffset: 0, dataLength: length, destination: bytes.baseAddress!)
+                    }
+                    guard result == kCMBlockBufferNoErr else { throw CheckFailure(message: "sample copy failed") }
+                    samples.append(contentsOf: values)
+                }
             }
             guard reader.status == .completed else { throw reader.error ?? CheckFailure(message: "reader failed") }
             guard samples.count == 88200 else { throw CheckFailure(message: "\(label): unexpected sample count \(samples.count)") }
@@ -57,20 +67,27 @@ struct CheckFailure: LocalizedError {
             }
             print("\(label): 44100 stereo frames checked")
         }
-        try check("both", 0.4, 0.4)
+        try await check("both", 0.4, 0.4)
         controller.setSoloed(true, for: .vocals)
-        try check("vocals solo", 0.4, 0)
+        try await check("vocals solo", 0.4, 0)
         controller.setMuted(true, for: .vocals)
-        try check("muted solo", 0, 0)
+        try await check("muted solo", 0, 0)
         controller.setSoloed(false, for: .vocals)
-        try check("vocals muted", 0, 0.4)
+        try await check("vocals muted", 0, 0.4)
         controller.setMuted(false, for: .vocals)
-        try check("unmuted", 0.4, 0.4)
+        try await check("unmuted", 0.4, 0.4)
         let source = root.appendingPathComponent("vocals.wav")
         await controller.loadSourceWaveform(url: source)
         guard controller.sourceWaveform.count == 512 else { throw CheckFailure(message: "source waveform unavailable") }
         await controller.toggleSource(url: source)
         guard controller.isSourcePlaying, !controller.isMixPlaying else { throw CheckFailure(message: "switch to source failed: \(controller.issue ?? "unknown")") }
+        await controller.toggleSource(url: source)
+        guard !controller.isSourcePlaying else { throw CheckFailure(message: "source pause failed") }
+        var ticks = 0
+        let observation = controller.$seconds.dropFirst().sink { _ in ticks += 1 }
+        try await Task.sleep(for: .milliseconds(450))
+        observation.cancel()
+        guard ticks == 0 else { throw CheckFailure(message: "paused source continued publishing playback time") }
         await controller.toggle(.accompaniment, directory: root)
         guard controller.playing == .accompaniment, !controller.isSourcePlaying else { throw CheckFailure(message: "switch to stem failed: \(controller.issue ?? "unknown")") }
         await controller.toggleMix(directory: root)

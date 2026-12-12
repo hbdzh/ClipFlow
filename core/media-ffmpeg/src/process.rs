@@ -12,6 +12,7 @@ pub(crate) struct Context<'a> {
     pub config: &'a BackendConfig,
     pub cancel: &'a AtomicBool,
     deadline: Instant,
+    pub copy_phase: Option<&'a std::sync::atomic::AtomicU8>,
     pub media_file_budget: Option<u64>,
 }
 
@@ -35,6 +36,7 @@ impl<'a> Context<'a> {
         Self {
             config,
             cancel,
+            copy_phase: None,
             media_file_budget: None,
             deadline: Instant::now() + budget,
         }
@@ -57,7 +59,7 @@ impl<'a> Context<'a> {
     }
 
     pub fn run(&self, program: &Path, args: &[OsString]) -> Result<Vec<u8>, MediaError> {
-        self.run_checked(program, args, None)
+        self.run_checked(program, args, None, capture)
     }
     pub fn run_media(
         &self,
@@ -66,14 +68,53 @@ impl<'a> Context<'a> {
         path: &Path,
         budget: u64,
     ) -> Result<Vec<u8>, MediaError> {
-        self.run_checked(program, args, Some((path, budget)))
+        self.run_checked(program, args, Some((path, budget)), capture)
     }
-    fn run_checked(
+    // Stream fixed-format records while retaining the normal stderr limit,
+    // cancellation, deadline and reap guarantees. Never allocate an unbounded line.
+    pub(crate) fn records<T: Send + 'static>(
+        &self,
+        program: &Path,
+        args: &[OsString],
+        mut state: T,
+        consume: impl Fn(&mut T, &str) -> bool + Send + 'static,
+    ) -> Result<T, MediaError> {
+        self.run_checked(program, args, None, move |stdout, limit, flag| {
+            use std::io::{BufRead, BufReader};
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader
+                    .by_ref()
+                    .take(limit.min(4096) as u64)
+                    .read_line(&mut line)?
+                    == 0
+                {
+                    break;
+                }
+                if !line.ends_with('\n') || !consume(&mut state, line.trim_end()) {
+                    flag.store(true, Ordering::Release);
+                    std::io::copy(&mut reader, &mut std::io::sink())?;
+                    break;
+                }
+            }
+            Ok(state)
+        })
+    }
+    fn run_checked<T: Send + 'static>(
         &self,
         program: &Path,
         args: &[OsString],
         file: Option<(&Path, u64)>,
-    ) -> Result<Vec<u8>, MediaError> {
+        read_output: impl FnOnce(
+            std::process::ChildStdout,
+            usize,
+            Arc<AtomicBool>,
+        ) -> std::io::Result<T>
+        + Send
+        + 'static,
+    ) -> Result<T, MediaError> {
         self.check()?;
         let child = Command::new(program)
             .args(args)
@@ -112,7 +153,7 @@ impl<'a> Context<'a> {
         // neither pipe is allowed to deadlock while the other produces diagnostics.
         let output_reader = thread::Builder::new()
             .name("media-stdout".into())
-            .spawn(move || capture(stdout, output_limit, out_flag));
+            .spawn(move || read_output(stdout, output_limit, out_flag));
         match output_reader {
             Ok(reader) => process.out = Some(reader),
             Err(_) => {
@@ -231,13 +272,13 @@ impl<'a> Context<'a> {
 
 // Own the child and both drains as one unit. Any early return or unwinding panic
 // first kills/reaps the direct child, then joins every reader already created.
-struct Process {
+struct Process<T> {
     child: Child,
     reaped: bool,
-    out: Option<thread::JoinHandle<std::io::Result<Vec<u8>>>>,
+    out: Option<thread::JoinHandle<std::io::Result<T>>>,
     err: Option<thread::JoinHandle<std::io::Result<Vec<u8>>>>,
 }
-impl Process {
+impl<T> Process<T> {
     fn stop(&mut self) -> Result<(), MediaError> {
         if self.reaped {
             return Ok(());
@@ -250,7 +291,7 @@ impl Process {
         Ok(())
     }
 }
-impl Drop for Process {
+impl<T> Drop for Process<T> {
     fn drop(&mut self) {
         let _ = self.stop();
         if let Some(reader) = self.out.take() {
@@ -302,6 +343,7 @@ mod tests {
             core004_enabled: false,
             video_transform_enabled: false,
             mix_stems_enabled: false,
+            long_copy_enabled: false,
             transcode_timeout_ms: 600000,
             max_output_bytes,
             ai_backend: None,

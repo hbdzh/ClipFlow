@@ -49,6 +49,11 @@ extension WorkspaceModel {
                 status = "空间检查未完成；会话与文件访问已保留，请安全关闭。"
                 return
             }
+            if queueCancelRequested {
+                discardStoragePreview()
+                status = "已取消空间检查，未提交本批任务。"
+                return
+            }
             storagePreview = ExportSpacePreview(id: pending.token, response: response, exports: pending.exports)
             status = response.ready ? "请确认输出空间后再开始导出；尚未提交任务。" : "空间检查未通过，尚未提交任务。"
         } catch {
@@ -82,18 +87,33 @@ struct ExportSpaceConfirmation: View {
     private func bytes(_ value: UInt64) -> String {
         ByteCountFormatter.string(fromByteCount: Int64(clamping: value), countStyle: .file)
     }
+    private func folders(for volume: StorageVolumePreview) -> [String] {
+        let paths = volume.itemIndices.compactMap { index in
+            preview.exports.indices.contains(index) ? preview.exports[index].destinationURL.deletingLastPathComponent().path : nil
+        }
+        return Set(paths).sorted()
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("确认导出").font(.title2.weight(.semibold))
-            Text("\(preview.exports.count) 项导出 · 确认前不会创建任务或输出文件。")
-                .foregroundStyle(.secondary)
+            HStack(spacing: 12) {
+                Image(systemName: preview.response.ready ? "square.and.arrow.up" : "exclamationmark.triangle")
+                    .font(.title2).foregroundStyle(preview.response.ready ? Color.accentColor : .orange)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(preview.response.ready ? "确认导出" : "暂时无法导出").font(.title2.weight(.semibold))
+                    Text("共 \(preview.exports.count) 项，确认前不会创建任务或文件。").foregroundStyle(.secondary)
+                }
+            }
+            Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     VStack(alignment: .leading, spacing: 10) {
                         Text("导出项目").font(.headline)
                         ForEach(preview.exports, id: \.id) { item in
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(item.draft.sourceName).font(.callout.weight(.medium)).lineLimit(2)
+                                Text(item.destinationURL.lastPathComponent).font(.headline).lineLimit(2).truncationMode(.middle)
+                                    .help(item.destinationURL.lastPathComponent)
+                                Text("源文件  \(item.draft.sourceName)").font(.callout).foregroundStyle(.secondary)
+                                    .lineLimit(1).truncationMode(.middle).help(item.draft.sourceName)
                                 Text("\(item.draft.mode.title) · \(timeText(item.draft.range.startUs))–\(timeText(item.draft.range.endUs)) 秒")
                                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                                 if item.draft.mode.transcodePreset != nil {
@@ -104,8 +124,6 @@ struct ExportSpaceConfirmation: View {
                                     Text("画面：\(transform.rotationDegrees)° · 缩放 \(transform.scalePercent)% · 位置 X \(transform.offsetX) / Y \(transform.offsetY) 像素")
                                         .font(.caption).foregroundStyle(.secondary)
                                 }
-                                Text("输出：\(item.destinationURL.lastPathComponent)")
-                                    .font(.caption).foregroundStyle(.secondary).lineLimit(2)
                             }.frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(10).background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 9))
                         }
@@ -113,36 +131,44 @@ struct ExportSpaceConfirmation: View {
                     Divider()
                     ForEach(preview.response.volumes) { volume in
                         VStack(alignment: .leading, spacing: 7) {
-                            Text("输出位置 \(volume.volumeIndex + 1)").font(.headline)
-                            ForEach(volume.itemIndices, id: \.self) { index in
-                                if preview.exports.indices.contains(index) {
-                                    Text(preview.exports[index].destinationURL.deletingLastPathComponent().path).font(.caption).textSelection(.enabled)
-                                }
+                            Label(preview.response.volumes.count == 1 ? "输出位置" : "输出位置 \(volume.volumeIndex + 1)", systemImage: "folder").font(.headline)
+                            ForEach(folders(for: volume), id: \.self) { path in
+                                Text(path).font(.caption).textSelection(.enabled)
                             }
-                            LabeledContent("目标卷当前可用", value: bytes(volume.availableStorageBytes))
+                            spaceRow("当前可用空间", volume.availableStorageBytes)
                                 .accessibilityIdentifier("storage-available-\(volume.volumeIndex)")
-                            LabeledContent("保守输出空间预算", value: bytes(volume.estimatedOutputBytes))
+                            spaceRow("预计输出占用", volume.estimatedOutputBytes)
                                 .accessibilityIdentifier("storage-output-budget-\(volume.volumeIndex)")
-                            LabeledContent("所需可用空间（含预留与清理余量）", value: bytes(volume.requiredStorageBytes))
+                            spaceRow("所需空间（含预留）", volume.requiredStorageBytes).fontWeight(.medium)
                                 .accessibilityIdentifier("storage-required-\(volume.volumeIndex)")
-                            if !volume.sufficient { Text("目标卷空间不足，请返回并选择其他位置。").foregroundStyle(.orange) }
+                            if !volume.sufficient { Text("目标卷空间不足，请取消导出。").foregroundStyle(.orange) }
                         }
                     }
                     ForEach(Array(preview.response.errors.enumerated()), id: \.offset) { _, error in
-                        Text("\(model.friendlyError(JobFailure(code: error.code, message: error.message))) [\(error.code)]").foregroundStyle(.orange)
+                        let name = preview.exports.indices.contains(error.index) ? preview.exports[error.index].draft.sourceName : "本批任务"
+                        Text("\(name) · \(model.friendlyError(JobFailure(code: error.code, message: error.message)))").foregroundStyle(.orange)
                     }
                 }.padding(.trailing, 8)
             }.frame(maxHeight: 330)
-            Text("预算由 Core 计算，不是成品大小预测或成功保证。确认后会重新预检；其他程序仍可能占用空间。")
+            Text("所需空间包含临时文件和清理余量。导出前会再次检查可用空间。")
                 .font(.callout).foregroundStyle(.secondary)
+            Divider()
             HStack {
-                Button("返回并选择其他位置") { model.cancelStoragePreview() }.keyboardShortcut(.cancelAction)
                 Spacer()
-                Button("确认并开始导出") { Task { await model.confirmStoragePreview() } }
+                Button("取消") { model.cancelStoragePreview() }.keyboardShortcut(.cancelAction)
+                Button("开始导出") { Task { await model.confirmStoragePreview() } }
                     .keyboardShortcut(.defaultAction)
                     .disabled(!preview.response.ready || model.isSubmitting || model.stopping)
                     .accessibilityIdentifier("confirm-storage-export")
             }
         }.padding(24).frame(width: 660)
+    }
+
+    private func spaceRow(_ title: String, _ size: UInt64) -> some View {
+        HStack {
+            Text(title).foregroundStyle(.secondary)
+            Spacer()
+            Text(bytes(size)).monospacedDigit()
+        }
     }
 }

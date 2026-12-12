@@ -43,7 +43,8 @@ fn processing_budget(config: &BackendConfig, request: &MediaRequest) -> std::tim
     std::time::Duration::from_millis(match request {
         MediaRequest::Probe { .. }
         | MediaRequest::Trim {
-            strategy: TrimStrategy::StreamCopy | TrimStrategy::StreamCopyV1,
+            strategy:
+                TrimStrategy::StreamCopy | TrimStrategy::StreamCopyV1 | TrimStrategy::PacketCopyV1,
             ..
         } => config.timeout_ms,
         MediaRequest::Trim {
@@ -88,6 +89,22 @@ fn output_budget(duration_us: i64) -> Result<u64, MediaError> {
         return Err(resource());
     }
     Ok(budget)
+}
+
+fn export_budget(source: &Source, media: &media::Media, duration: i64) -> Result<u64, MediaError> {
+    if media.info["long_copy_max_range_us"].is_number() {
+        let size = std::fs::metadata(&source.path)
+            .map_err(|_| resource())?
+            .len();
+        // A remux retains compressed payloads. Bound container/index growth
+        // separately and never apply the encoder's per-second reservation cap.
+        let whole = size
+            .checked_add(size / 8)
+            .and_then(|n| n.checked_add(32 * 1024 * 1024))
+            .ok_or_else(resource)?;
+        return Ok(output_budget(duration).map_or(whole, |estimate| estimate.min(whole)));
+    }
+    output_budget(duration)
 }
 
 fn reservation_bytes(budget: u64) -> Result<u64, MediaError> {
@@ -170,7 +187,7 @@ fn preview_item(
         }
     };
     let source = Source::open(path)?;
-    let media = media::inspect(context, &source.path)?;
+    let media = media::inspect_video(context, &source.path, true)?;
     let destination = files::destination(&source, destination)?;
     let identity = parent_identity(&destination)?;
     let (start, end) = match request {
@@ -190,7 +207,7 @@ fn preview_item(
             "Requested range is outside the source timeline.",
         ));
     }
-    let budget = output_budget(end - start)?;
+    let budget = export_budget(&source, &media, end - start)?;
     let (volume, available) = storage(context, &destination)?;
     source.unchanged()?;
     if parent_identity(&destination)? != identity {
@@ -327,6 +344,7 @@ impl Drop for Lease {
 }
 pub struct PreparedMedia {
     quarantined: AtomicBool,
+    copy_phase: std::sync::atomic::AtomicU8,
     mix_published: AtomicBool,
     processing_budget: std::time::Duration,
     preflight_elapsed: std::time::Duration,
@@ -365,6 +383,14 @@ pub fn resource_snapshot() -> Value {
     json!({"reserved_storage_bytes":bytes,"reserved_target_count":targets,"estimated_retained_plan_bytes":plan,"quarantined":quarantined()||bytes.is_none()||targets.is_none()||plan.is_none()})
 }
 impl PreparedMedia {
+    pub fn copy_phase(&self) -> Option<&'static str> {
+        match self.copy_phase.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => Some("checking_source"),
+            2 => Some("copying"),
+            3 => Some("verifying"),
+            _ => None,
+        }
+    }
     pub fn mix_published(&self) -> bool {
         self.mix_published
             .load(std::sync::atomic::Ordering::Acquire)
@@ -533,12 +559,16 @@ fn preflight_audio_preview(
     started: std::time::Instant,
     processing_budget: std::time::Duration,
 ) -> Result<PreparedMedia, MediaError> {
-    let info = crate::audio_probe::inspect(context, &source.path)?.ok_or_else(|| {
-        MediaError::new(
-            "UNSUPPORTED_FORMAT",
-            "PCM preview requires supported audio-only input.",
-        )
-    })?;
+    let info = if secondary_source.is_some() {
+        crate::audio_probe::inspect_stem(context, &source.path)?
+    } else {
+        crate::audio_probe::inspect(context, &source.path)?.ok_or_else(|| {
+            MediaError::new(
+                "UNSUPPORTED_FORMAT",
+                "PCM preview requires supported audio-only input.",
+            )
+        })?
+    };
     let count = media::integer(&info["sample_count"])?;
     let channels = media::integer(&info["streams"][0]["channels"])?;
     if let Some(second) = &secondary_source {
@@ -554,12 +584,7 @@ fn preflight_audio_preview(
                 "Stem inputs must be distinct files.",
             ));
         }
-        let second_info = crate::audio_probe::inspect(context, &second.path)?.ok_or_else(|| {
-            MediaError::new(
-                "UNSUPPORTED_FORMAT",
-                "Mix requires two compatible float WAV stems.",
-            )
-        })?;
+        let second_info = crate::audio_probe::inspect_stem(context, &second.path)?;
         let second_count = media::integer(&second_info["sample_count"])?;
         let rate = media::integer(&info["streams"][0]["sample_rate"])?;
         let second_rate = media::integer(&second_info["streams"][0]["sample_rate"])?;
@@ -652,6 +677,7 @@ fn preflight_audio_preview(
     remaining_budget(processing_budget, elapsed)?;
     Ok(PreparedMedia {
         quarantined: AtomicBool::new(false),
+        copy_phase: Default::default(),
         mix_published: AtomicBool::new(false),
         processing_budget,
         preflight_elapsed: elapsed,
@@ -679,7 +705,7 @@ pub fn preflight(
     cancel: &AtomicBool,
 ) -> Result<PreparedMedia, MediaError> {
     let started = std::time::Instant::now();
-    let processing_budget = processing_budget(config, request);
+    let mut processing_budget = processing_budget(config, request);
     if QUARANTINED.load(std::sync::atomic::Ordering::Acquire) {
         return Err(MediaError::new(
             "CLEANUP_FAILED",
@@ -800,6 +826,7 @@ pub fn preflight(
         remaining_budget(processing_budget, elapsed)?;
         return Ok(PreparedMedia {
             quarantined: AtomicBool::new(false),
+            copy_phase: Default::default(),
             mix_published: AtomicBool::new(false),
             processing_budget,
             preflight_elapsed: elapsed,
@@ -820,7 +847,55 @@ pub fn preflight(
             _target: None,
         });
     }
-    let mut media = media::inspect(&context, &source.path)?;
+    let probing = matches!(request, MediaRequest::Probe { .. });
+    let mut media = if matches!(
+        request,
+        MediaRequest::Trim {
+            strategy: TrimStrategy::PacketCopyV1,
+            ..
+        }
+    ) {
+        if !config.long_copy_enabled {
+            return Err(MediaError::new(
+                "UNSUPPORTED_BACKEND",
+                "Packet verification unavailable.",
+            ));
+        }
+        media::inspect_copy(&context, &source.path)?
+    } else {
+        media::inspect_video(&context, &source.path, true)?
+    };
+    if !probing && media.frames.is_empty() {
+        if (media.duration_us <= 600_000_000
+            && !matches!(
+                request,
+                MediaRequest::Trim {
+                    strategy: TrimStrategy::StreamCopyV1 | TrimStrategy::PacketCopyV1,
+                    ..
+                }
+            ))
+            || matches!(
+                request,
+                MediaRequest::Trim {
+                    strategy: TrimStrategy::StreamCopy,
+                    ..
+                }
+            )
+        {
+            media = media::inspect(&context, &source.path)?;
+        } else if !matches!(
+            request,
+            MediaRequest::Trim {
+                strategy: TrimStrategy::StreamCopyV1 | TrimStrategy::PacketCopyV1,
+                ..
+            }
+        ) {
+            return Err(MediaError::new(
+                "UNSUPPORTED_FORMAT",
+                "Long recordings require stream copy.",
+            ));
+        }
+    }
     if matches!(request, MediaRequest::Probe { .. })
         && let Some(rate) = media::verified_cfr_rate(&media)
     {
@@ -845,18 +920,31 @@ pub fn preflight(
                 ..
             } => {
                 if *strategy != TrimStrategy::AccurateReencode {
-                    if *strategy == TrimStrategy::StreamCopyV1 {
-                        scope::supported(&media)?;
+                    if matches!(
+                        strategy,
+                        TrimStrategy::StreamCopyV1 | TrimStrategy::PacketCopyV1
+                    ) && media.frames.is_empty()
+                    {
+                        // Keep discovery on the short deadline. Decode and hash
+                        // verification of a long-source excerpt uses the export budget.
+                        processing_budget =
+                            std::time::Duration::from_millis(config.transcode_timeout_ms);
+                        scope::copy_layout(&media, true)?;
+                    } else {
+                        if matches!(
+                            strategy,
+                            TrimStrategy::StreamCopyV1 | TrimStrategy::PacketCopyV1
+                        ) {
+                            scope::supported(&media)?;
+                        }
+                        media.packets = media::packet_info(&context, &source.path)?;
+                        crate::trim::preflight(
+                            &media,
+                            *start_us,
+                            *end_us,
+                            *strategy != TrimStrategy::StreamCopy,
+                        )?;
                     }
-                    // The copy planner needs the next keyframe's packet DTS for
-                    // non-EOF boundaries; inspect() only populates frames.
-                    media.packets = media::packet_info(&context, &source.path)?;
-                    crate::trim::preflight(
-                        &media,
-                        *start_us,
-                        *end_us,
-                        *strategy != TrimStrategy::StreamCopy,
-                    )?;
                     // Execution re-reads packets after rechecking source identity.
                     // Do not retain a potentially large preflight packet list.
                     media.packets = Vec::new();
@@ -874,7 +962,7 @@ pub fn preflight(
                 "Requested range is outside the source timeline.",
             ));
         }
-        budget = output_budget(end - start)?;
+        budget = export_budget(&source, &media, end - start)?;
         if let MediaRequest::Transcode {
             profile,
             audio_selection,
@@ -981,6 +1069,7 @@ pub fn preflight(
         preflight_elapsed,
         parent_identity,
         quarantined: AtomicBool::new(false),
+        copy_phase: Default::default(),
         mix_published: AtomicBool::new(false),
         _target: target,
         _plan: plan_lease,
@@ -1039,6 +1128,7 @@ fn execute_inner(
     // and other items' preflight work never advance this stored duration.
     let remaining = remaining_budget(prepared.processing_budget, prepared.preflight_elapsed)?;
     let mut context = Context::with_budget(config, cancel, remaining);
+    context.copy_phase = Some(&prepared.copy_phase);
     context.media_file_budget = Some(prepared.budget);
     context.check()?;
     prepared.source.unchanged()?;
@@ -1152,7 +1242,7 @@ fn execute_inner(
                     prepared.media.clone().ok_or_else(resource)?,
                     *start_us,
                     *end_us,
-                    *strategy == TrimStrategy::StreamCopyV1,
+                    *strategy,
                 ),
             }
         }
@@ -1215,6 +1305,7 @@ mod tests {
             core004_enabled: true,
             video_transform_enabled: false,
             mix_stems_enabled: false,
+            long_copy_enabled: false,
             max_output_bytes: 1024,
             ai_backend: None,
         };

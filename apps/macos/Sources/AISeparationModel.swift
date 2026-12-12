@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Darwin
 import Foundation
+import UniformTypeIdentifiers
 
 private struct AIComponents: Sendable {
     let worker: URL
@@ -19,6 +20,7 @@ private struct AIExportCleanupFailure: LocalizedError, Sendable {
     static let shared = AISeparationModel()
     let audition = StemPlaybackController()
     var canChooseSource: Bool { !stopping && !isRunning && !isConfiguring && !isRestoringComponents && !cleanupUnconfirmed }
+    var canConfigure: Bool { componentStore != nil && bundledComponents != nil }
     var canStart: Bool { canChooseSource && sourceURL != nil && configurationReady }
     var canExport: Bool { canChooseSource && resultDirectory != nil }
     func stopAudition() async {
@@ -27,6 +29,45 @@ private struct AIExportCleanupFailure: LocalizedError, Sendable {
     }
     @Published private(set) var sourceURL: URL?
     @Published private(set) var resultDirectory: URL?
+    @Published private(set) var exportedStems = false
+    var hasUnsavedStems: Bool { resultDirectory != nil && !exportedStems }
+    var canCancel: Bool { isRunning && !changingSource && (!isExporting || isMixExporting) && !cleanupUnconfirmed }
+    private var changingSource = false
+
+    private func confirmDiscard(action: String) async -> Bool {
+        guard hasUnsavedStems else { return true }
+        guard let window = NSApp.windows.first(where: { $0.title == AppBrand.name && !$0.isSheet }),
+              window.attachedSheet == nil else { return false }
+        let alert = NSAlert()
+        alert.messageText = "还没有导出人声和伴奏"
+        alert.informativeText = "继续会移除当前分离的两条临时音轨。已导出的文件会保留。"
+        alert.addButton(withTitle: "返回")
+        alert.addButton(withTitle: action).hasDestructiveAction = true
+        return await alert.beginSheetModal(for: window) == .alertSecondButtonReturn
+    }
+
+    func requestStart() async {
+        guard canStart, await confirmDiscard(action: "重新分离") else { return }
+        await start()
+    }
+    func chooseAudioURLs(_ urls: [URL]) async {
+        guard canChooseSource else { return }
+        guard urls.count == 1, let url = urls.first, url.isFileURL else {
+            issue = "请一次选择一个本地音频文件。"; return
+        }
+        let access = SecurityAccess(url)
+        defer { access.release() }
+        guard let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .contentTypeKey]),
+              info.isRegularFile == true, info.contentType?.conforms(to: .audio) == true,
+              FileManager.default.isReadableFile(atPath: url.path) else {
+            issue = "请选择可读取的音频文件，例如 WAV、MP3 或 M4A。"; return
+        }
+        guard await confirmDiscard(action: "更换音频") else { return }
+        await importSource(url)
+        if canChooseSource && sourceURL == url && !Self.saveBookmark(url, key: BookmarkKey.source) {
+            issue = "本次可继续使用，但音频授权无法保存；重启后请重新选择。"
+        }
+    }
     @Published private(set) var status = "选择音频后开始分离。"
     @Published private(set) var issue: String?
     private(set) var lastCoreFailure: JobFailure?
@@ -56,19 +97,19 @@ private struct AIExportCleanupFailure: LocalizedError, Sendable {
         let found: Bool? = RecentTaskLedger.shared.withAIResultDirectory(id) { directory in
             NSWorkspace.shared.activateFileViewerSelecting([directory]); return true
         }
-        if found != true { historyIssue = "结果已移动、删除或授权失效，请重新选择结果文件夹。" }
+        historyIssue = found == true ? nil : "结果已移动、删除或授权失效，请重新选择结果文件夹。"
     }
     func openHistory(_ id: UUID, stem: StemPlaybackController.Stem) {
         let opened: Bool? = RecentTaskLedger.shared.withAIResultDirectory(id) { directory in
             NSWorkspace.shared.open(directory.appendingPathComponent(stem.filename))
         }
-        if opened != true { historyIssue = "结果不可打开，请重新授权或重新选择结果文件夹。" }
+        historyIssue = opened == true ? nil : "结果不可打开，请重新授权或重新选择结果文件夹。"
     }
     func reauthorizeHistory(_ id: UUID) async {
         guard canChooseSource, !NativeFilePanels.hasPending else { return }
         guard let panel = NativeFilePanels.open() else { return }; panel.message = "重新选择这条记录的原结果文件夹"
         panel.canChooseFiles = false; panel.canChooseDirectories = true
-        let selection = await NativeFilePanels.choose(panel)
+        let selection = await NativeFilePanels.choose(panel, allowSheetHost: true)
         guard selection.response == .OK, canChooseSource, let directory = selection.url else { return }
         recordHistory { try RecentTaskLedger.shared.reauthorizeAIResult(id, directory: directory) }
     }
@@ -138,6 +179,7 @@ private struct AIExportCleanupFailure: LocalizedError, Sendable {
                 }
             }
         } else {
+            componentStatus = "分离组件不可用。"
             componentIssue = "随应用安装的分离组件缺失，请恢复完整应用后重试。"
         }
         if stale { issue = "部分文件授权已失效，请重新选择。" }
@@ -150,18 +192,16 @@ private struct AIExportCleanupFailure: LocalizedError, Sendable {
     func chooseSource() async {
         guard canChooseSource, !NativeFilePanels.hasPending else { return }
         guard let panel = NativeFilePanels.open() else { return }; panel.message = "选择需要分离的音频"
+        panel.allowedContentTypes = [.audio]
         panel.canChooseFiles = true; panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
         let selection = await NativeFilePanels.choose(panel)
         guard selection.response == .OK, canChooseSource, let url = selection.url else { return }
-        await importSource(url)
-        if canChooseSource && sourceURL == url && !Self.saveBookmark(url, key: BookmarkKey.source) {
-            issue = "本次可继续使用，但音频授权无法保存；重启后请重新选择。"
-        }
+        await chooseAudioURLs([url])
     }
     func importSource(_ url: URL) async {
         guard canChooseSource else { return }
-        isRunning = true
-        defer { isRunning = false }
+        changingSource = true; isRunning = true
+        defer { changingSource = false; isRunning = false }
         do { try await audition.stop() }
         catch { cleanupUnconfirmed = true; issue = error.localizedDescription; return }
         guard !stopping, !cleanupUnconfirmed else { return }
@@ -169,13 +209,12 @@ private struct AIExportCleanupFailure: LocalizedError, Sendable {
             if url.resolvingSymlinksInPath().path.hasPrefix(root.path + "/") {
                 issue = "请先导出结果，再将其作为新音频导入。"; return
             }
-            isRunning = true; resultDirectory = nil
+            resultDirectory = nil
             do { try await Self.remove(root); workspace = nil }
-            catch { cleanupUnconfirmed = true; isRunning = false; issue = "上次结果清理尚未确认。"; return }
-            isRunning = false
+            catch { cleanupUnconfirmed = true; issue = "上次结果清理尚未确认。"; return }
         }
         guard !stopping else { return }
-        sourceURL = url; issue = nil; status = "音频已选择。"
+        exportedStems = false; sourceURL = url; issue = nil; status = "音频已选择。"
     }
     func configure() async {
         guard canChooseSource, !NativeFilePanels.hasPending, let componentStore, bundledComponents != nil else { return }
@@ -222,7 +261,7 @@ private struct AIExportCleanupFailure: LocalizedError, Sendable {
         }
         guard !stopping else { isRunning = false; return }
         guard !cancelRequested else { isRunning = false; status = "已取消，原试听结果保留。"; return }
-        jobID = nil; historyID = nil; historyIssue = nil; issue = nil; lastCoreFailure = nil; resultDirectory = nil; activeJobState = nil
+        exportedStems = false; jobID = nil; historyID = nil; historyIssue = nil; issue = nil; lastCoreFailure = nil; resultDirectory = nil; activeJobState = nil
         UserDefaults.standard.set(true, forKey: Self.pendingAttemptKey)
         previousAttemptInterrupted = false
         status = "正在准备音频…"
@@ -332,7 +371,7 @@ private struct AIExportCleanupFailure: LocalizedError, Sendable {
             issue = "请选择刚刚授权的导出文件夹。"; return
         }
         await export(to: destination, resultDirectory: resultDirectory, access: access)
-        if !saved && issue == nil { issue = "本次已导出，但文件夹授权无法保存；重启后请重新选择。" }
+        if !saved && issue == nil && exportedStems { issue = "本次已导出，但文件夹授权无法保存；重启后请重新选择。" }
     }
     func exportMixResult() async {
         guard canExport, !NativeFilePanels.hasPending, let directory = resultDirectory else { return }
@@ -443,8 +482,10 @@ private struct AIExportCleanupFailure: LocalizedError, Sendable {
         isRunning = true; isExporting = true; issue = nil; status = "正在导出…"
         exportAccess = access
         do {
-            try await Self.publish(resultDirectory, to: destination); status = "两条音轨已导出。"
-            if let historyID { recordHistory { try RecentTaskLedger.shared.recordAIExport(historyID, directory: destination) } }
+            try await Self.publish(resultDirectory, to: destination); exportedStems = true; status = "两条音轨已导出。"
+            if let historyID, RecentTaskLedger.shared.aiTasks.contains(where: { $0.id == historyID }) {
+                recordHistory { try RecentTaskLedger.shared.recordAIExport(historyID, directory: destination) }
+            }
         }
         catch let failure as AIExportCleanupFailure {
             cleanupUnconfirmed = true; exportCleanupDirectory = failure.directory
@@ -469,10 +510,14 @@ private struct AIExportCleanupFailure: LocalizedError, Sendable {
         resultDirectory = nil
     }
     private static func message(_ code: String?, fallback: String?) -> String {
+        if fallback == "The audio duration is unsupported." || fallback == "The WAV duration is unsupported." {
+            return "音频时长超出分离范围，请选择约 0.05 秒至 1 小时的音频。"
+        }
         switch code {
+        case "TIMEOUT": return "分离或混音处理超时，请检查磁盘和系统负载后重试。"
         case "DEPENDENCY_MISSING": return "分离组件缺失或不匹配，请重新配置。"
         case "MODEL_INVALID": return "模型文件不匹配，请选择已审核的模型。"
-        case "UNSUPPORTED_FORMAT", "INVALID_INPUT": return "音频格式或内容不受支持，请检查后重试。"
+        case "UNSUPPORTED_FORMAT", "INVALID_INPUT": return "请检查音频是否完整。支持单音轨 WAV、FLAC、MP3 或 M4A（AAC-LC），采样率为 44.1 或 48 kHz，单声道或立体声。"
         case "OUTPUT_VALIDATION_FAILED": return "音轨或导出结果未通过完整性检查，请重新分离后重试。"
         case "OUTPUT_EXISTS": return "目标文件已存在，请更换名称；原文件未被覆盖。"
         case "OUT_OF_DISK", "RESOURCE_LIMIT": return "空间或处理资源不足，请检查后重试。"

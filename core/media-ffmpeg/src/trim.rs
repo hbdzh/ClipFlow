@@ -2,7 +2,7 @@ use crate::files::{self, Source, Temporary};
 use crate::media::{self, Media, integer};
 use crate::process::{Context, args};
 use crate::time::{Rational, seconds_arg};
-use media_domain::{MAX_MEDIA_RESULT_BYTES, MediaError};
+use media_domain::{MAX_MEDIA_RESULT_BYTES, MediaError, TrimStrategy};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -192,23 +192,80 @@ pub(crate) fn execute(
     mut media: Media,
     start_us: i64,
     end_us: i64,
-    extended: bool,
+    strategy: TrimStrategy,
 ) -> Result<Value, MediaError> {
+    let extended = strategy != TrimStrategy::StreamCopy;
+    let phase = |v| {
+        if let Some(slot) = context.copy_phase {
+            slot.store(v, std::sync::atomic::Ordering::Relaxed)
+        }
+    };
+    phase(1);
+    if strategy == TrimStrategy::PacketCopyV1 && !context.config.long_copy_enabled {
+        return Err(MediaError::new(
+            "UNSUPPORTED_BACKEND",
+            "Packet verification unavailable.",
+        ));
+    }
+    let window = extended && context.config.long_copy_enabled && media.frames.is_empty();
     if extended {
-        crate::scope::supported(&media)?;
+        crate::scope::copy_layout(&media, window)?;
     } else {
         supported(&media)?;
     }
     let destination = files::destination(source, destination)?;
-    media.packets = media::packet_info(context, &source.path)?;
+    let index = if window {
+        Some(crate::recording::source_index(
+            context,
+            &source.path,
+            &mut media,
+            start_us,
+            end_us,
+        )?)
+    } else {
+        media.packets = media::packet_info(context, &source.path)?;
+        None
+    };
     let plan = plan(&media, start_us, end_us)?;
-    let source_hashes = media::frame_hashes(context, &source.path)?;
-    if source_hashes.len() != media.frames.len() {
+    if window
+        && (plan.start_us < media.origin_us
+            || plan
+                .end_us
+                .checked_sub(media.origin_us)
+                .is_none_or(|end| end.saturating_add(50_000) < end_us))
+    {
         return Err(seek_error());
     }
-    // Validate source audio as well. A parseable container is not proof that the
-    // source streams decode completely and can be safely handed off as a result.
-    media::full_decode(context, &source.path)?;
+    let count = plan.end_index - plan.start_index;
+    let quick = window && strategy == TrimStrategy::PacketCopyV1;
+    let source_hashes = if quick {
+        None
+    } else {
+        let hashes = media::frame_hashes_at(
+            context,
+            &source.path,
+            window.then_some((plan.start_us, count)),
+        )?;
+        if hashes.len() != if window { count } else { media.frames.len() } {
+            return Err(seek_error());
+        }
+        if !window {
+            media::full_decode(context, &source.path)?;
+        }
+        Some(hashes)
+    };
+    let origin_pts = if window {
+        integer(
+            &media
+                .streams
+                .iter()
+                .find(|s| s["codec_type"] == "video")
+                .ok_or_else(seek_error)?["start_pts"],
+        )?
+    } else {
+        media.frames[0].pts
+    };
+    source.unchanged()?;
     let mut last_error = seek_error();
     for (attempt, duration) in plan.durations_us.iter().enumerate() {
         context.check()?;
@@ -244,7 +301,10 @@ pub(crate) fn execute(
                 "-c",
                 "copy",
                 "-avoid_negative_ts",
-                "make_zero",
+                // Let the MP4 edit list represent AAC preroll and reordered
+                // DTS. Shifting them to zero can shorten the final decoded
+                // video frame and invalidate an otherwise exact CFR grid.
+                if extended { "disabled" } else { "make_zero" },
                 "-map_metadata",
                 "-1",
                 "-f",
@@ -264,15 +324,23 @@ pub(crate) fn execute(
                 }
             }
             command.push(temporary.path.as_os_str().to_owned());
+            phase(2);
             context.run_media(
                 &context.config.ffmpeg,
                 &command,
                 &temporary.path,
                 context.media_file_budget.unwrap_or(u64::MAX),
             )?;
-            let output = media::inspect(context, &temporary.path)?;
+            phase(3);
+            let mut output = if quick {
+                media::inspect_copy(context, &temporary.path)?
+            } else if window {
+                media::inspect_video(context, &temporary.path, true)?
+            } else {
+                media::inspect(context, &temporary.path)?
+            };
             if extended {
-                crate::scope::supported(&output).map_err(|_| {
+                crate::scope::copy_layout(&output, window).map_err(|_| {
                     MediaError::new(
                         "OUTPUT_VALIDATION_FAILED",
                         "Stream-copy output changed its accepted CORE-003 scope.",
@@ -329,19 +397,47 @@ pub(crate) fn execute(
                     "Output stream layout changed.",
                 ));
             }
-            let hashes = media::frame_hashes(context, &temporary.path)?;
-            media::validate_hashes(&source_hashes, &hashes, plan.start_index, plan.end_index)?;
-            let output_packets = media::packet_info(context, &temporary.path)?;
-            media::validate_packets(&media.packets, &output_packets)?;
-            media::validate_packet_timing(
-                &media.streams,
-                &media.packets,
-                &output.streams,
-                &output_packets,
-                plan.start_pts,
-            )?;
-            media::full_decode(context, &temporary.path)?;
-            let av_delta = av_end_delta(&output.streams, &output_packets)?;
+            if let Some(source_hashes) = &source_hashes {
+                let hashes = media::frame_hashes(context, &temporary.path)?;
+                let first = if window { 0 } else { plan.start_index };
+                media::validate_hashes(source_hashes, &hashes, first, first + count)?;
+            }
+            let av_delta = if let Some(index) = &index {
+                let delta = crate::recording::verify(
+                    context,
+                    &temporary.path,
+                    index,
+                    &media,
+                    &output,
+                    plan.start_pts,
+                    plan.end_us - plan.start_us,
+                    count,
+                )?;
+                if !quick {
+                    output.info["video_frame_count"] = json!(count);
+                }
+                delta
+            } else {
+                let output_packets = media::packet_info(context, &temporary.path)?;
+                media::validate_packets(&media.packets, &output_packets)?;
+                media::validate_packet_timing(
+                    &media.streams,
+                    &media.packets,
+                    &output.streams,
+                    &output_packets,
+                    plan.start_pts,
+                )?;
+                av_end_delta(&output.streams, &output_packets)?
+            };
+            if quick {
+                crate::recording::decode_edges(
+                    context,
+                    &temporary.path,
+                    plan.end_us - plan.start_us,
+                )?;
+            } else {
+                media::full_decode(context, &temporary.path)?;
+            }
             let mut result = json!({
                 "schema_version": 0,"mock_only":false,"file_created":true,
                 "requested_range_us":{"start_us":start_us,"end_us":end_us},
@@ -350,21 +446,29 @@ pub(crate) fn execute(
                 "output_media_info":output.info,
                 "stream_copy_plan":{
                     "alignment":"enclose_keyframes","source_time_base":format!("{}/{}",media.time_base.numerator,media.time_base.denominator),
-                    "video_origin_pts":media.frames[0].pts,"actual_start_pts":plan.start_pts,"actual_end_exclusive_pts":plan.end_pts,
+                    "video_origin_pts":origin_pts,"actual_start_pts":plan.start_pts,"actual_end_exclusive_pts":plan.end_pts,
                     "input_seek_timestamp":true,"execution_duration_us":duration,"read_to_eof":duration.is_none(),
-                    "attempts":attempt+1,"maximum_attempts":plan.durations_us.len(),"microsecond_rounding":"integer division toward zero; exclusive DTS cutoff candidates validated against every source frame"
+                    "attempts":attempt+1,"maximum_attempts":plan.durations_us.len(),"microsecond_rounding":"integer division toward zero; exclusive DTS cutoff candidates validated against selected stream boundaries"
                 },
-                "validation":{"all_streams_retained":true,"complete_source_frame_sequence":true,"verified_video_frames":hashes.len(),
-                    "compressed_packet_payloads_from_source":true,"decode_all_streams":true,"packet_dts_monotonic":true,
+                "validation":{"all_streams_retained":true,"complete_source_frame_sequence":!quick,"verified_video_frames":if quick {0}else{count},
+                    "compressed_packet_payloads_from_source":true,"decode_all_streams":!quick,"packet_dts_monotonic":true,
                     "all_stream_packet_sequences_contiguous":true,"source_relative_packet_timestamps":true,"packet_timestamp_tolerance_us":2000,
                     "audio_video_end_difference_us":av_delta,"perceptual_av_sync_verified":false,"source_identity_unchanged":true}
             });
+            if quick {
+                result["validation"]["verified_video_packets"] = json!(count);
+                result["validation"]["edges_decoded"] = json!(true);
+            }
             if extended {
                 result["strategy"] = json!("stream_copy");
                 result["profile"] = json!("mp4_h264_copy_v1");
                 result["reencoded"] = json!(false);
                 result["lossless"] = json!(true);
-                result["validation"]["core003_scope_verified"] = json!(true);
+                if window {
+                    result["validation"]["long_copy_scope_verified"] = json!(true);
+                } else {
+                    result["validation"]["core003_scope_verified"] = json!(true);
+                }
             }
             let serialized = serde_json::to_vec(&result)
                 .map_err(|_| MediaError::new("INTERNAL", "Result cannot be serialized."))?;

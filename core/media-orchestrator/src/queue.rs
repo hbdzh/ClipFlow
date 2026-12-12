@@ -115,7 +115,16 @@ impl State {
     }
     fn snapshot(&self) -> Value {
         let global = media_ffmpeg::resource_snapshot();
-        json!({"schema_version":0,"operation":"queue_snapshot","queued_job_ids":self.pending,"running_job_id":self.running,"active_count":self.active_count(),"queue_capacity":CAPACITY,"history_limit":HISTORY,"history":self.history.iter().filter_map(|id|self.jobs.get(id).map(|j|j.history(id))).collect::<Vec<_>>(),"resources":{"scope":"this_engine_nonterminal_plans","global_reserved_storage_bytes":global["reserved_storage_bytes"],"global_reserved_target_count":global["reserved_target_count"],"global_estimated_retained_plan_bytes":global["estimated_retained_plan_bytes"],"global_quarantined":global["quarantined"],"reserved_storage_bytes":self.jobs.values().filter(|j|j.state.active()).map(|j|j.summary["reserved_storage_bytes"].as_u64().unwrap_or(0)).sum::<u64>(),"estimated_retained_plan_bytes":self.jobs.values().filter(|j|j.state.active()).map(|j|j.summary["estimated_retained_plan_bytes"].as_u64().unwrap_or(0)).sum::<u64>(),"maximum_estimated_plan_bytes":134217728},"cleanup_unconfirmed":self.cleanup_failed||heavy::quarantined()||media_ffmpeg::quarantined()})
+        let phase = self
+            .running
+            .as_ref()
+            .and_then(|id| self.jobs.get(id))
+            .and_then(|j| match j.prepared.as_ref()? {
+                QueuePlan::Media(plan) => plan.copy_phase(),
+                #[cfg(target_os = "macos")]
+                QueuePlan::Ai(_) => None,
+            });
+        json!({"schema_version":0,"operation":"queue_snapshot","queued_job_ids":self.pending,"running_job_id":self.running,"copy_phase":phase,"active_count":self.active_count(),"queue_capacity":CAPACITY,"history_limit":HISTORY,"history":self.history.iter().filter_map(|id|self.jobs.get(id).map(|j|j.history(id))).collect::<Vec<_>>(),"resources":{"scope":"this_engine_nonterminal_plans","global_reserved_storage_bytes":global["reserved_storage_bytes"],"global_reserved_target_count":global["reserved_target_count"],"global_estimated_retained_plan_bytes":global["estimated_retained_plan_bytes"],"global_quarantined":global["quarantined"],"reserved_storage_bytes":self.jobs.values().filter(|j|j.state.active()).map(|j|j.summary["reserved_storage_bytes"].as_u64().unwrap_or(0)).sum::<u64>(),"estimated_retained_plan_bytes":self.jobs.values().filter(|j|j.state.active()).map(|j|j.summary["estimated_retained_plan_bytes"].as_u64().unwrap_or(0)).sum::<u64>(),"maximum_estimated_plan_bytes":134217728},"cleanup_unconfirmed":self.cleanup_failed||heavy::quarantined()||media_ffmpeg::quarantined()})
     }
     fn prune_submissions(&mut self) {
         while self.submissions.len() > HISTORY {
@@ -199,7 +208,9 @@ fn summary(request: &MediaRequest, prepared: &PreparedMedia) -> Value {
                 "profile".into(),
                 match strategy {
                     TrimStrategy::StreamCopy => Value::Null,
-                    TrimStrategy::StreamCopyV1 => json!(STREAM_COPY_V1_PROFILE),
+                    TrimStrategy::PacketCopyV1 | TrimStrategy::StreamCopyV1 => {
+                        json!(STREAM_COPY_V1_PROFILE)
+                    }
                     TrimStrategy::AccurateReencode => json!(ACCURATE_REENCODE_PROFILE),
                 },
             );

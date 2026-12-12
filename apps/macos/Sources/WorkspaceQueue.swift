@@ -10,9 +10,34 @@ struct PendingQueueSubmission {
 }
 
 extension WorkspaceModel {
+    private var hasActiveQueueTasks: Bool {
+        tasks.contains { $0.sessionId == queueSessionId && !$0.terminal }
+    }
     var queuedTasks: [WorkspaceTask] {
         let ids = queueSnapshot?.queuedJobIds ?? []
-        return ids.compactMap { id in tasks.first { $0.sessionId == queueSessionId && $0.coreJobId == id } }
+        guard !ids.isEmpty else { return [] }
+        var byID: [String: WorkspaceTask] = [:]
+        for item in tasks where item.sessionId == queueSessionId && !item.terminal {
+            if let id = item.coreJobId { byID[id] = item }
+        }
+        return ids.compactMap { byID[$0] }
+    }
+    var queueActivity: String {
+        guard let snapshot = queueSnapshot else { return status }
+        let waiting = snapshot.queuedJobIds.count
+        if let id = snapshot.runningJobId,
+           let item = tasks.first(where: { $0.sessionId == queueSessionId && $0.coreJobId == id && !$0.terminal }) {
+            let stage = switch snapshot.copyPhase {
+            case "checking_source": "正在检查源片段"
+            case "copying": "正在复制音视频"
+            case "verifying": "正在校验输出"
+            default: "正在导出"
+            }
+            let phase = item.state == "cancelling" ? "正在取消" : stage
+            let suffix = waiting == 0 ? "" : " · 另有 \(waiting) 项排队"
+            return "\(phase) \(item.destinationName)\(suffix)"
+        }
+        return waiting > 0 ? "等待导出 · \(waiting) 项排队" : status
     }
     var displayedTasks: [WorkspaceTask] {
         let running = tasks.filter { $0.sessionId == queueSessionId && $0.coreJobId == queueSnapshot?.runningJobId && !$0.terminal }
@@ -20,24 +45,38 @@ extension WorkspaceModel {
         let included = Set(ordered.map(\.id))
         return ordered + tasks.filter { !included.contains($0.id) }
     }
-    var batchCount: Int { assets.filter { $0.includedInBatch }.count }
-    var canSubmitBatch: Bool { queueEnabled && !isSubmitting && pendingQueue == nil && !stopping && !unconfirmedCleanup && batchCount > 0 }
+    var batchVideoCount: Int { assets.count(where: \.canJoinBatch) }
+    func setBatchIncluded(_ included: Bool, matching query: String = "") {
+        assets = assets.map { asset in
+            guard query.isEmpty || asset.url.lastPathComponent.localizedStandardContains(query) else { return asset }
+            var updated = asset
+            updated.includedInBatch = included && asset.canJoinBatch
+            return updated
+        }
+    }
+    var batchCount: Int { assets.count(where: \.includedInBatch) }
+    var canSubmitBatch: Bool { queueEnabled && canImport && !needsComponentCheck && batchCount > 0 }
     func toggleBatchAsset(_ id: UUID) {
-        guard let i = assets.firstIndex(where: { $0.id == id }) else { return }
+        guard let i = assets.firstIndex(where: { $0.id == id }), assets[i].canJoinBatch else { return }
         assets[i].includedInBatch.toggle()
     }
     func queueDraft(asset: WorkspaceAsset) -> ExportDraft? {
         guard let info = asset.info, !info.isAudioOnly, info.streams.contains(where: { $0.codecType == "video" }),
               let start = parseTimeText(asset.startText), let end = parseTimeText(asset.endText),
               start >= 0, start < end, end <= info.durationUs,
+              info.longCopyMaxRangeUs.map({ asset.mode == .streamCopyV1 && end - start <= $0 }) ?? true,
               (asset.videoTransform.isIdentity || (asset.mode == .transcodeStandard && connection?.capabilities.features["video_transform_v1"]?.available == true)) else { return nil }
         return ExportDraft(assetId: asset.id, sourceURL: asset.url, sourceName: asset.url.lastPathComponent,
             range: MediaRange(startUs: start, endUs: end), mode: asset.mode, configuration: backendConfiguration,
+            packetCheck: asset.mode == .streamCopyV1 && supportsPacketCheck && !deepCopyCheck,
             audioSelection: asset.mode.transcodePreset == nil ? .all : asset.audioSelection,
             expectedAudioIndices: asset.info?.streams.filter { $0.codecType == "audio" }.map(\.index),
             videoTransform: asset.videoTransform.isIdentity ? nil : asset.videoTransform)
     }
     private func queueDraftIssue(_ asset: WorkspaceAsset) -> String {
+        if asset.info?.longCopyMaxRangeUs != nil {
+            return "\(asset.url.lastPathComponent)：请使用快速无损剪辑，并检查所选区间和画面变换。"
+        }
         let reason = !asset.videoTransform.isIdentity && asset.mode != .transcodeStandard
             ? "画面变换需要标准有损转码；请切换模式或重置变换"
             : !asset.videoTransform.isIdentity && connection?.capabilities.features["video_transform_v1"]?.available != true
@@ -63,7 +102,7 @@ extension WorkspaceModel {
                 range: value.draft.range, preset: preset, audio: value.draft.audioSelection, videoTransform: value.draft.videoTransform)
         }
         return .trim(source: value.draft.sourceURL, destination: value.destinationURL,
-            range: value.draft.range, strategy: value.draft.mode)
+            range: value.draft.range, strategy: value.draft.mode, packetCheck: value.draft.packetCheck == true)
     }
     func releaseQueueLeases(_ id: UUID) {
         for lease in queueLeases.removeValue(forKey: id) ?? [] { release(lease) }
@@ -89,7 +128,7 @@ extension WorkspaceModel {
         guard let pending = pendingQueue, !pendingQueueNeedsConfirmation, !isSubmitting, !stopping, !unconfirmedCleanup else { return }
         isSubmitting = true; issue = nil; submissionErrors = []; closed = false
         status = "正在检查本批素材与目标；接收前不会创建排队任务。"
-        defer { isSubmitting = false; isExporting = !queueLeases.isEmpty; updatePhase() }
+        defer { isSubmitting = false; isExporting = hasActiveQueueTasks; updatePhase() }
         var submissionAttempted = false
         var acceptedReceipt = false
         do {
@@ -144,7 +183,9 @@ extension WorkspaceModel {
                 resultURLs[item.id] = item.destinationURL
             }
             selectedTaskId = pending.exports.first?.id
-            pendingQueue = nil; isExporting = true; persistTasks()
+            pendingQueue = nil; isExporting = true
+            trimQueueHistory()
+            persistTasks()
             if queueCancelRequested || stopping { for id in ids { try await exportBridge.cancel(id: id) } }
             await refreshQueue()
             beginQueuePolling()
@@ -169,25 +210,55 @@ extension WorkspaceModel {
             defer { queuePollTask = nil }
             while !stopping && !Task.isCancelled {
                 await refreshQueue()
-                if queueLeases.isEmpty || unconfirmedCleanup { break }
+                if !hasActiveQueueTasks || unconfirmedCleanup { break }
                 do { try await Task.sleep(for: .milliseconds(80)) } catch { break }
             }
         }
     }
     func refreshQueue() async {
-        guard queueConfiguration != nil, !stopping, !queueRefreshInProgress else { return }
-        queueRefreshInProgress = true
-        defer { queueRefreshInProgress = false }
+        // A poll started before a cancel/reorder may contain the previous
+        // order. Wait for it, then share a read started after this request.
+        if let previous = queueRefreshTask { await previous.value }
+        guard queueConfiguration != nil, !stopping else { return }
+        if let fresh = queueRefreshTask { await fresh.value; return }
+        let refresh = Task { @MainActor [self] in
+            defer { queueRefreshTask = nil }
+            guard !stopping else { return }
+            await readQueue()
+        }
+        queueRefreshTask = refresh
+        await refresh.value
+    }
+    private func readQueue() async {
+        var changed = false
+        defer {
+            // Commit one coherent summary even if a later poll in the same pass failed.
+            if changed || needsHistoryRetry {
+                trimQueueHistory()
+                persistTasks()
+            }
+            if !stopping {
+                let active = hasActiveQueueTasks
+                if isExporting != active { isExporting = active }
+                updatePhase()
+            }
+        }
         do {
             let value = try await exportBridge.queueSnapshot()
             guard !stopping else { return }
-            queueSnapshot = value
+            if queueSnapshot != value { queueSnapshot = value }
+            let waiting = Set(value.queuedJobIds)
             if value.cleanupUnconfirmed { unconfirmedCleanup = true; issue = friendlyError(JobFailure(code: "CLEANUP_FAILED", message: "")) }
             for item in tasks where item.sessionId == queueSessionId && !item.terminal {
                 guard let coreID = item.coreJobId else { continue }
+                // The queue snapshot already confirms pending jobs. Fetch a
+                // detailed result as soon as an ID leaves the waiting list.
+                if item.state == "queued", waiting.contains(coreID) { continue }
                 do {
                     let snapshot = try await exportBridge.poll(id: coreID)
                     guard !stopping else { return }
+                    guard snapshot.state != item.state || snapshot.error != item.failure else { continue }
+                    changed = true
                     observeQueue(snapshot, taskID: item.id)
                     if ["succeeded", "failed", "cancelled"].contains(snapshot.state) {
                         if snapshot.error?.code == "CLEANUP_FAILED" { unconfirmedCleanup = true }
@@ -197,6 +268,7 @@ extension WorkspaceModel {
                     // Bounded Core history may evict a terminal result before a
                     // slow observer reads it. Preserve honest interruption.
                     if let i = tasks.firstIndex(where: { $0.id == item.id }) {
+                        changed = true
                         tasks[i].state = "interrupted"; tasks[i].interrupted = true
                         tasks[i].failure = JobFailure(code: "NOT_FOUND", message: "Core记录已清除或过期，结果未独立确认。")
                     }
@@ -207,7 +279,6 @@ extension WorkspaceModel {
                 let latest = try await exportBridge.queueSnapshot()
                 guard !stopping else { return }; queueSnapshot = latest
             }
-            isExporting = !queueLeases.isEmpty; updatePhase(); trimQueueHistory(); persistTasks()
         } catch { guard !stopping else { return }; issue = "队列状态暂未确认：\(error.localizedDescription)" }
     }
     func observeQueue(_ value: JobSnapshot, taskID: UUID) {
@@ -217,6 +288,9 @@ extension WorkspaceModel {
         var matches = result?.exportStrategy == request.draft.mode
             && result?.requestedRangeUs?.startUs == request.draft.range.startUs
             && result?.requestedRangeUs?.endUs == request.draft.range.endUs
+        if request.draft.mode == .streamCopyV1 && request.draft.packetCheck != true {
+            matches = matches && result?.validation?.decodeAllStreams == true
+        }
         if request.draft.mode.transcodePreset != nil {
             let actual = result?.transcodePlan?.selectedSourceAudioStreamIndices
             let expected: [Int]?
@@ -228,7 +302,10 @@ extension WorkspaceModel {
             matches = matches && expected != nil && actual == expected
             matches = matches && result?.transcodePlan?.videoTransform == request.draft.videoTransform
         }
-        if !matches, let index = tasks.firstIndex(where: { $0.id == taskID }) {
+        if matches, let index = tasks.firstIndex(where: { $0.id == taskID }) {
+            // The destination may not have existed when the request was accepted.
+            if let bookmark = RecentTaskStore.bookmark(request.destinationURL) { tasks[index].destinationBookmark = bookmark }
+        } else if let index = tasks.firstIndex(where: { $0.id == taskID }) {
             tasks[index].state = "unconfirmed"; tasks[index].result = nil
             tasks[index].failure = JobFailure(code: "OUTPUT_CONTRACT_MISMATCH", message: "Core结果与本项冻结请求不一致，未确认可用结果。")
             issue = "输出结果与原请求不一致，未交付可打开结果；请保留现场检查。"
@@ -244,9 +321,15 @@ extension WorkspaceModel {
     }
     func awaitQueue() async {
         while (!queueLeases.isEmpty || isSubmitting) && !unconfirmedCleanup && !stopping && pendingQueue == nil {
-            await refreshQueue()
-            try? await Task.sleep(for: .milliseconds(40))
+            if queuePollTask == nil { await refreshQueue() }
+            do { try await Task.sleep(for: .milliseconds(40)) } catch { return }
         }
+    }
+    // A pending submission has no Core IDs yet. Never cancel unrelated jobs.
+    func cancelPendingSubmission() {
+        guard pendingQueue != nil, isSubmitting, !stopping, !unconfirmedCleanup else { return }
+        queueCancelRequested = true
+        status = pendingQueueNeedsConfirmation ? "正在取消空间检查…" : "正在取消本批提交…"
     }
     func cancelQueue(taskID: UUID? = nil) async {
         if pendingQueue != nil && taskID == nil { queueCancelRequested = true; status = "已记录取消；收到本批真实任务身份后将请求 Core 取消。" }

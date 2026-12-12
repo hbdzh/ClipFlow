@@ -16,6 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         core004_enabled: true,
         video_transform_enabled: false,
         mix_stems_enabled: false,
+        long_copy_enabled: false,
         max_output_bytes: 16 * 1024 * 1024,
         ai_backend: None,
     };

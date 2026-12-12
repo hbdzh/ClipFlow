@@ -95,6 +95,43 @@ fn probe(context: &Context<'_>, path: &Path, options: &[&str]) -> Result<Value, 
     serde_json::from_slice(&raw).map_err(|_| invalid())
 }
 
+// The mix path subsequently validates the RIFF structure, exact byte
+// count and every sample of both stems. Avoid per-packet JSON for long WAVs.
+pub(crate) fn inspect_stem(context: &Context<'_>, path: &Path) -> Result<Value, MediaError> {
+    let mut header = [0; 12];
+    crate::files::open_regular_read(path)?
+        .read_exact(&mut header)
+        .map_err(|_| invalid())?;
+    if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" {
+        return Err(unsupported());
+    }
+    let raw = probe(context, path, &["-show_format", "-show_streams"])?;
+    let streams = raw["streams"].as_array().ok_or_else(invalid)?;
+    if streams.len() != 1 || raw["format"]["format_name"] != "wav" {
+        return Err(unsupported());
+    }
+    let stream = &streams[0];
+    if stream["codec_name"] != "pcm_f32le" {
+        // Preserve input comparison and validation errors for other PCM formats.
+        return inspect(context, path)?.ok_or_else(unsupported);
+    }
+    if stream["time_base"] != "1/44100"
+        || integer(&stream["sample_rate"])? != 44100
+        || integer(&stream["channels"])? != 2
+        || stream["channel_layout"]
+            .as_str()
+            .is_some_and(|v| v != "stereo")
+    {
+        return Err(unsupported());
+    }
+    wav_layout(path, 2)?;
+    let count = integer(&stream["duration_ts"])?;
+    if !(2049..=44100 * 3600).contains(&count) {
+        return Err(unsupported());
+    }
+    Ok(json!({"sample_count": count, "streams": [{"sample_rate":44100,"channels":2}]}))
+}
+
 /// None delegates video to the unchanged video inspector.
 pub(crate) fn inspect(context: &Context<'_>, path: &Path) -> Result<Option<Value>, MediaError> {
     let mut header = [0; 12];

@@ -125,9 +125,9 @@ import AppKit
             }
         }
     }
-    static func choose(_ panel: NSSavePanel) async -> Selection {
+    static func choose(_ panel: NSSavePanel, allowSheetHost: Bool = false) async -> Selection {
         await withCheckedContinuation { continuation in
-            begin(panel) { continuation.resume(returning: $0) }
+            begin(panel, allowSheetHost: allowSheetHost) { continuation.resume(returning: $0) }
         }
     }
     static func cancelAll() {

@@ -19,7 +19,7 @@ ClipFlow 是一款原生桌面音视频工具，将常用的媒体处理功能�
 
 ## 开发状态
 
-ClipFlow 正在开发中，目前提供 macOS 本机开发版，尚无正式发行版。Windows 和鸿蒙 PC 版本计划后续开发。
+[下载 ClipFlow 0.1](https://github.com/hbdzh/ClipFlow/releases/tag/v0.1)（Apple Silicon，macOS 27.0 或更高版本）。打开 DMG 后将 ClipFlow 拖到“应用程序”。开发版采用 ad-hoc 签名，未经 Apple 公证，系统可能阻止打开。仅处理可信素材。Windows 和鸿蒙 PC 暂未提供。
 
 ## 从源码运行
 

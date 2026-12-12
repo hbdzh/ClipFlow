@@ -48,6 +48,9 @@ pub(crate) fn language(value: &Value) -> Option<&str> {
 }
 
 pub(crate) fn verified_cfr_rate(media: &Media) -> Option<String> {
+    if media.frames.is_empty() {
+        return None;
+    }
     let rate = crate::scope::rate(media).ok()?;
     crate::scope::validate_cfr(
         &media
@@ -93,7 +96,62 @@ fn probe_json(context: &Context<'_>, path: &Path, options: &[&str]) -> Result<Va
     serde_json::from_slice(&bytes).map_err(|_| invalid())
 }
 
+fn import_timeline(video: &Value, time: Rational) -> Result<Option<(i64, i64)>, MediaError> {
+    timeline(video, time, 60_000_000)
+}
+fn timeline(video: &Value, time: Rational, minimum: i64) -> Result<Option<(i64, i64)>, MediaError> {
+    let (Ok(start), Ok(ticks)) = (integer(&video["start_pts"]), integer(&video["duration_ts"]))
+    else {
+        return Ok(None);
+    };
+    let duration = time.micros(ticks)?;
+    if duration <= minimum {
+        return Ok(None);
+    }
+    let origin = time.micros(start)?;
+    origin.checked_add(duration).ok_or_else(invalid)?;
+    Ok(Some((origin, duration)))
+}
+
+#[test]
+fn long_import_uses_video_time_base_without_assuming_cfr() {
+    let time = Rational::parse("1/90000").unwrap();
+    assert_eq!(
+        import_timeline(&json!({"start_pts":12600,"duration_ts":226836150}), time).unwrap(),
+        Some((140000, 2520401666))
+    );
+    for v in [
+        json!({}),
+        json!({"start_pts":0,"duration_ts":5400000}),
+        json!({"start_pts":0,"duration_ts":-1}),
+    ] {
+        assert_eq!(import_timeline(&v, time).unwrap(), None);
+    }
+    assert!(import_timeline(&json!({"start_pts":i64::MAX,"duration_ts":226836150}), time).is_err());
+}
+
 pub(crate) fn inspect(context: &Context<'_>, path: &Path) -> Result<Media, MediaError> {
+    inspect_video(context, path, false)
+}
+
+// Import needs a timeline, not a cut plan. Never infer CFR or keyframes
+// from a nominal frame rate or container frame count.
+pub(crate) fn inspect_video(
+    context: &Context<'_>,
+    path: &Path,
+    importing: bool,
+) -> Result<Media, MediaError> {
+    inspect_impl(context, path, importing, false)
+}
+pub(crate) fn inspect_copy(context: &Context<'_>, path: &Path) -> Result<Media, MediaError> {
+    inspect_impl(context, path, true, true)
+}
+fn inspect_impl(
+    context: &Context<'_>,
+    path: &Path,
+    importing: bool,
+    packet_copy: bool,
+) -> Result<Media, MediaError> {
     crate::references::reject_external(path)?;
     let raw = probe_json(context, path, &["-show_format", "-show_streams"])?;
     let raw_streams = raw["streams"].as_array().ok_or_else(invalid)?;
@@ -210,6 +268,35 @@ pub(crate) fn inspect(context: &Context<'_>, path: &Path) -> Result<Media, Media
         no_display_side_data && (no_colour || bt709) && crate::references::simple_edits(path)?;
     let video_index = integer(&video["index"])?;
     let time_base = Rational::parse(video["time_base"].as_str().ok_or_else(invalid)?)?;
+    if importing
+        && context.config.long_copy_enabled
+        && let Some((origin_us, duration_us)) = if packet_copy {
+            timeline(video, time_base, 0)?
+        } else {
+            import_timeline(video, time_base)?
+        }
+    {
+        let info = json!({
+            "container":container, "video_origin_us":origin_us, "duration_us":duration_us,
+            "long_copy_max_range_us": if duration_us > 600_000_000 { Some(duration_us) } else { None },
+            "raw_format_start_time":raw["format"]["start_time"].as_str(),
+            "trim_display_metadata_supported":trim_display_metadata_supported,
+            "core003_display_metadata_supported":core003_display_metadata_supported,
+            "streams":streams, "limits":{"maximum_streams":16,"input_protocol":"file","demuxer":"mov"}
+        });
+        return Ok(Media {
+            info,
+            streams,
+            frames: Vec::new(),
+            time_base,
+            packets: Vec::new(),
+            video_index,
+            origin_us,
+            duration_us,
+            trim_display_metadata_supported,
+            core003_display_metadata_supported,
+        });
+    }
     let raw_frames = probe_json(
         context,
         path,
@@ -283,17 +370,25 @@ pub(crate) fn inspect(context: &Context<'_>, path: &Path) -> Result<Media, Media
 }
 
 pub(crate) fn packet_info(context: &Context<'_>, path: &Path) -> Result<Vec<Value>, MediaError> {
-    let raw = probe_json(
-        context,
-        path,
-        &[
-            "-show_packets",
-            "-show_data_hash",
-            "sha256",
-            "-show_entries",
-            "packet=stream_index,pts,dts,duration,flags,data_hash",
-        ],
-    )?;
+    packet_window(context, path, None)
+}
+
+pub(crate) fn packet_window(
+    context: &Context<'_>,
+    path: &Path,
+    interval: Option<&str>,
+) -> Result<Vec<Value>, MediaError> {
+    let mut options = vec![
+        "-show_packets",
+        "-show_data_hash",
+        "sha256",
+        "-show_entries",
+        "packet=stream_index,pts,dts,duration,flags,data_hash",
+    ];
+    if let Some(interval) = interval {
+        options.extend(["-read_intervals", interval]);
+    }
+    let raw = probe_json(context, path, &options)?;
     let packets = raw["packets"].as_array().ok_or_else(invalid)?.clone();
     let mut last_dts = BTreeMap::new();
     for packet in &packets {
@@ -384,6 +479,14 @@ fn decode_order_text(text: &str, streams: &[i64]) -> Result<usize, MediaError> {
 }
 
 pub(crate) fn frame_hashes(context: &Context<'_>, path: &Path) -> Result<Vec<String>, MediaError> {
+    frame_hashes_at(context, path, None)
+}
+
+pub(crate) fn frame_hashes_at(
+    context: &Context<'_>,
+    path: &Path,
+    window: Option<(i64, usize)>,
+) -> Result<Vec<String>, MediaError> {
     let mut command = args(&[
         "-hide_banner",
         "-nostdin",
@@ -391,7 +494,11 @@ pub(crate) fn frame_hashes(context: &Context<'_>, path: &Path) -> Result<Vec<Str
         "error",
         "-xerror",
         "-threads",
-        "1",
+        if context.config.long_copy_enabled {
+            "0"
+        } else {
+            "1"
+        },
         "-protocol_whitelist",
         "file",
         "-format_whitelist",
@@ -401,9 +508,20 @@ pub(crate) fn frame_hashes(context: &Context<'_>, path: &Path) -> Result<Vec<Str
         "-use_absolute_path",
         "0",
         "-copyts",
-        "-i",
     ]);
+    if let Some((start, _)) = window {
+        command.extend(args(&[
+            "-seek_timestamp",
+            "1",
+            "-ss",
+            &crate::time::seconds_arg(start),
+        ]));
+    }
+    command.push("-i".into());
     command.push(path.as_os_str().to_owned());
+    if let Some((_, count)) = window {
+        command.extend(args(&["-frames:v", &count.to_string()]));
+    }
     command.extend(args(&[
         "-map",
         "0:v:0",
@@ -415,19 +533,27 @@ pub(crate) fn frame_hashes(context: &Context<'_>, path: &Path) -> Result<Vec<Str
         "sha256",
         "-",
     ]));
-    let output = context.run(&context.config.ffmpeg, &command)?;
-    let text = std::str::from_utf8(&output).map_err(|_| invalid())?;
-    let mut frames = Vec::new();
-    for line in text
-        .lines()
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-    {
-        let hash = line.rsplit(',').next().ok_or_else(invalid)?.trim();
-        if hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
-            return Err(invalid());
-        }
-        frames.push(hash.to_owned());
-    }
+    let frames = context.records(
+        &context.config.ffmpeg,
+        &command,
+        Vec::new(),
+        |frames, line| {
+            if line.is_empty() || line.starts_with('#') {
+                return true;
+            }
+            let Some(hash) = line.rsplit(',').next().map(str::trim) else {
+                return false;
+            };
+            if frames.len() >= 2_000_000
+                || hash.len() != 64
+                || !hash.bytes().all(|c| c.is_ascii_hexdigit())
+            {
+                return false;
+            }
+            frames.push(hash.to_owned());
+            true
+        },
+    )?;
     if frames.is_empty() {
         return Err(invalid());
     }
@@ -588,7 +714,11 @@ pub(crate) fn full_decode(context: &Context<'_>, path: &Path) -> Result<(), Medi
         "error",
         "-xerror",
         "-threads",
-        "1",
+        if context.config.long_copy_enabled {
+            "0"
+        } else {
+            "1"
+        },
         "-protocol_whitelist",
         "file",
         "-format_whitelist",

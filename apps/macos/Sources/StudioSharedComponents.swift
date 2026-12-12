@@ -15,7 +15,7 @@ struct StudioWorkspaceLayout<Sidebar: View, Content: View, Inspector: View>: Vie
 
     var body: some View {
         NavigationSplitView(columnVisibility: $visibility) {
-            sidebar().navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 270)
+            sidebar().navigationSplitViewColumnWidth(min: 206, ideal: 224, max: 270)
         } detail: {
             HStack(spacing: 0) {
                 mainContent.frame(minWidth: 300)
@@ -29,8 +29,12 @@ struct StudioWorkspaceLayout<Sidebar: View, Content: View, Inspector: View>: Vie
     }
 
     private var mainContent: some View {
-        ScrollView {
-            content().frame(maxWidth: 1040).frame(maxWidth: .infinity).padding(20)
+        GeometryReader { geometry in
+            ScrollView {
+                content().frame(maxWidth: 1040).frame(maxWidth: .infinity)
+                    .frame(minHeight: max(0, geometry.size.height - 40), alignment: .top)
+                    .padding(20)
+            }
         }.background(Color(nsColor: .windowBackgroundColor))
     }
 }
@@ -42,8 +46,8 @@ private struct StudioInspectorDivider: View {
     private let limits: ClosedRange<CGFloat> = 270...340
 
     var body: some View {
-        Rectangle().fill(Color.clear)
-            .frame(width: 12)
+        Rectangle().fill(Color(nsColor: .windowBackgroundColor))
+            .frame(width: 10)
             .overlay { Rectangle().fill(Color(nsColor: .separatorColor)).frame(width: 1) }
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
@@ -81,28 +85,31 @@ struct StudioInspectorLayout<Content: View, Action: View>: View {
         VStack(alignment: .leading, spacing: 0) {
             if !audio {
                 Picker("设置", selection: $tab) { Text("画面").tag(0); Text("音频").tag(1) }
-                    .pickerStyle(.segmented).padding(16)
+                    .pickerStyle(.segmented).labelsHidden().controlSize(.large)
+                    .frame(maxWidth: .infinity).padding(.horizontal, 18).padding(.vertical, 14)
                 Divider()
             }
             ScrollView {
-                VStack(alignment: .leading, spacing: 20) { content() }
+                VStack(alignment: .leading, spacing: 16) { content() }
                     .padding(18).frame(maxWidth: .infinity, alignment: .leading)
             }
             Divider()
-            action().padding(16)
+            action().padding(.horizontal, 18).padding(.vertical, 14)
         }.frame(maxHeight: .infinity, alignment: .top)
     }
 }
 
 struct StudioVideoStage<Picture: View, Controls: View>: View {
+    var audioOnly = false
     @ViewBuilder let picture: () -> Picture
     @ViewBuilder let controls: () -> Controls
 
     var body: some View {
         VStack(spacing: 0) {
-            picture().aspectRatio(16/8.4, contentMode: .fit).frame(maxHeight: 360)
-                .frame(maxWidth: .infinity).background(Color.black).clipped()
-            controls().foregroundStyle(.white).padding(.horizontal, 18).padding(.vertical, 13)
+            Color.black.aspectRatio(16.0/9.0, contentMode: .fit).frame(maxWidth: audioOnly ? 327 : 640)
+                .frame(maxWidth: .infinity).background(Color.black)
+                .overlay { picture() }.clipped()
+            controls().environment(\.colorScheme, .dark).foregroundStyle(.white).padding(.horizontal, 14).padding(.vertical, 10)
                 .background(Color(red: 0.09, green: 0.10, blue: 0.13))
         }.clipShape(RoundedRectangle(cornerRadius: 12))
     }
@@ -112,8 +119,8 @@ struct StudioWaveformPanel<Content: View>: View {
     @ViewBuilder let content: () -> Content
     var body: some View {
         VStack(spacing: 0) { content() }
-            .padding(.bottom, 14)
-            .background(Color(red: 0.12, green: 0.14, blue: 0.18), in: RoundedRectangle(cornerRadius: 12))
+            .background(Color(red: 0.10, green: 0.12, blue: 0.16))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 }
 
@@ -123,6 +130,7 @@ struct StudioContentCard<Content: View>: View {
         VStack(alignment: .leading, spacing: 12) { content() }
             .padding(16).frame(maxWidth: .infinity, alignment: .leading)
             .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
+            .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(.primary.opacity(0.09)) }
     }
 }
 
@@ -157,10 +165,14 @@ struct StudioSeparationSettings<Details: View, Status: View>: View {
                     .background(.quaternary, in: RoundedRectangle(cornerRadius: 7))
                 details()
             }
-            Divider(); Text("分离内容").font(.headline)
-            Label("人声", systemImage: "checkmark.square.fill").foregroundStyle(Color.accentColor)
-            Label("伴奏", systemImage: "checkmark.square.fill").foregroundStyle(Color.accentColor)
-            Divider(); Text("输出").font(.headline); LabeledContent("格式", value: "WAV · 44.1 kHz")
+            Divider()
+            VStack(alignment: .leading, spacing: 12) {
+                Text("输出音轨").font(.headline)
+                HStack { Label("人声", systemImage: "mic.fill"); Spacer(); Text("WAV").foregroundStyle(.secondary) }
+                HStack { Label("伴奏", systemImage: "music.note"); Spacer(); Text("WAV").foregroundStyle(.secondary) }
+                HStack { Text("采样率"); Spacer(); Text("44.1 kHz").foregroundStyle(.secondary) }
+            }
+            Divider()
             status()
         }
     }
@@ -209,15 +221,27 @@ struct StudioTrimControls: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("裁剪区间").font(.headline)
             HStack {
-                VStack(alignment: .leading) { Text("开始（秒）").font(.caption); TextField("开始", text: $start).accessibilityIdentifier("range-start") }
-                Text("→").foregroundStyle(.secondary)
-                VStack(alignment: .leading) { Text("结束（秒）").font(.caption); TextField("结束", text: $end).accessibilityIdentifier("range-end") }
-            }.textFieldStyle(.roundedBorder).monospacedDigit().disabled(!editingEnabled)
-            HStack { Button("设为入点", action: setInPoint); Button("设为出点", action: setOutPoint) }.disabled(!pointsEnabled)
+                Text("裁剪区间").font(.headline)
+                Spacer()
+                Text("单位为秒").font(.caption).foregroundStyle(.secondary)
+            }
+            HStack(alignment: .top, spacing: 12) {
+                endpoint("入点", text: $start, id: "range-start", action: setInPoint)
+                endpoint("出点", text: $end, id: "range-end", action: setOutPoint)
+            }
             if let issue { Text(issue).font(.caption).foregroundStyle(.orange) }
         }
+    }
+
+    private func endpoint(_ name: String, text: Binding<String>, id: String, action: @escaping () -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(name).font(.callout.weight(.medium)).foregroundStyle(.secondary)
+            TextField(name, text: text).textFieldStyle(.roundedBorder).monospacedDigit()
+                .disabled(!editingEnabled).accessibilityIdentifier(id)
+            Button(action: action) { Text("设为" + name).frame(maxWidth: .infinity) }
+                .disabled(!pointsEnabled).help("将当前播放位置设为" + name)
+        }.frame(maxWidth: .infinity)
     }
 }
 
@@ -233,13 +257,17 @@ struct StudioExportControls<Selection: Hashable, Actions: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("导出").font(.headline)
+            HStack {
+                Text("导出模式").font(.headline)
+                Spacer()
+                Text("MP4").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            }
             Picker("导出模式", selection: $selection) {
                 Text("快速 · 无损流复制").tag(fast)
                 Text("精确 · 有损重编码").tag(accurate)
                 Text("转码 · 标准画质").tag(standard)
                 Text("转码 · 720p 较小体积").tag(compact)
-            }.labelsHidden().disabled(!editingEnabled).accessibilityIdentifier("export-strategy")
+            }.labelsHidden().controlSize(.large).disabled(!editingEnabled).accessibilityIdentifier("export-strategy")
             Text(isReencoded ? "所选模式会重新编码。" : "实际范围可能扩展到关键帧。")
                 .font(.caption).foregroundStyle(.secondary)
             actions()
@@ -269,12 +297,11 @@ struct StudioSidebarRow: View {
 
     var body: some View {
         HStack(spacing: 9) {
-            Image(systemName: icon).foregroundStyle(selected ? Color.accentColor : .secondary)
-                .frame(width: 34, height: 34)
-                .background(Color.accentColor.opacity(selected ? 0.14 : 0.06), in: RoundedRectangle(cornerRadius: 7))
+            Image(systemName: icon).symbolRenderingMode(.hierarchical)
+                .frame(width: 22, height: 28)
             VStack(alignment: .leading, spacing: 3) {
-                Text(name).lineLimit(1).truncationMode(.middle)
-                Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Text(name).font(.callout.weight(selected ? .semibold : .regular)).lineLimit(1).truncationMode(.middle)
+                Text(detail).font(.caption.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
             }
         }
         .padding(.vertical, 3)

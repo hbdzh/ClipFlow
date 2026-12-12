@@ -151,6 +151,10 @@ fn trim_request(
         "strategy":"stream_copy","stream_selection":"all_supported","allow_reencode_fallback":false});
     match strategy {
         TrimStrategy::StreamCopy => {}
+        TrimStrategy::PacketCopyV1 => {
+            request["copy_validation"] = json!("packets_v1");
+            request["profile"] = json!(STREAM_COPY_V1_PROFILE);
+        }
         TrimStrategy::StreamCopyV1 => request["profile"] = json!(STREAM_COPY_V1_PROFILE),
         TrimStrategy::AccurateReencode => {
             request["strategy"] = json!("accurate_reencode");

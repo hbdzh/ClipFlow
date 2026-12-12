@@ -2,46 +2,6 @@ import AppKit
 import Foundation
 import SwiftUI
 
-// A local monitor leaves text editing and accessibility keyboard navigation with AppKit.
-struct PlaybackKeyboard: NSViewRepresentable {
-    let model: WorkspaceModel
-    let preview: PreviewController
-    func makeCoordinator() -> Coordinator { Coordinator(model, preview) }
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView(); context.coordinator.install(view: view); return view
-    }
-    func updateNSView(_ view: NSView, context: Context) {}
-    static func dismantleNSView(_ view: NSView, coordinator: Coordinator) { coordinator.remove() }
-    @MainActor final class Coordinator {
-        private let model: WorkspaceModel
-        private let preview: PreviewController
-        private var monitor: Any?
-        private weak var view: NSView?
-        init(_ model: WorkspaceModel, _ preview: PreviewController) { self.model = model; self.preview = preview }
-        func install(view: NSView) {
-            self.view = view
-            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                let handled = MainActor.assumeIsolated {
-                    guard let self, let window = self.view?.window, NSApp.keyWindow === window,
-                          WorkspaceNavigation.acceptsPlayback(in: window), self.preview.ready,
-                          !self.model.stopping, !self.model.unconfirmedCleanup else { return false }
-                    let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
-                    if event.keyCode == 49, modifiers.isEmpty {
-                        self.preview.togglePlayback(); return true
-                    }
-                    if modifiers == .option, [123, 124].contains(event.keyCode), self.model.canStepPreviewFrame {
-                        let direction = event.keyCode == 123 ? -1 : 1
-                        Task { await self.model.stepPreviewFrame(direction: direction) }
-                        return true
-                    }
-                    return false
-                }
-                return handled ? nil : event
-            }
-        }
-        func remove() { if let monitor { NSEvent.removeMonitor(monitor) }; monitor = nil }
-    }
-}
 @MainActor
 final class WorkspaceDelegate: NSObject, NSApplicationDelegate {
     private var closingWindow: NSWindow?
@@ -62,6 +22,20 @@ final class WorkspaceDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         Task {
             do {
+                let ai = AISeparationModel.shared
+                if !ApplicationShutdown.shared.started && ai.hasUnsavedStems {
+                    let alert = NSAlert()
+                    alert.messageText = "退出并移除未导出的音轨？"
+                    alert.informativeText = "人声和伴奏尚未成组导出。退出会清理临时音轨，已导出的文件会保留。"
+                    alert.addButton(withTitle: "返回工作区")
+                    alert.addButton(withTitle: "退出").hasDestructiveAction = true
+                    if alert.runModal() != .alertSecondButtonReturn {
+                        sender.reply(toApplicationShouldTerminate: false)
+                        closingWindow?.makeKeyAndOrderFront(nil)
+                        sender.activate()
+                        return
+                    }
+                }
                 NativeFilePanels.cancelAll()
                 try await ApplicationShutdown.shared.shutdown()
                 await NativeHeartbeat.shared.stop()
@@ -80,28 +54,68 @@ final class WorkspaceDelegate: NSObject, NSApplicationDelegate {
     }
 }
 struct MediaStudioSpikeApp: App {
-    @ObservedObject private var model = WorkspaceModel.shared
-    @ObservedObject private var ai = AISeparationModel.shared
-    @ObservedObject private var navigation = WorkspaceNavigation.shared
     @NSApplicationDelegateAdaptor(WorkspaceDelegate.self) private var delegate
     var body: some Scene {
         Window(AppBrand.name, id: "workspace") { WorkspaceView(model: .shared, preview: WorkspaceModel.shared.preview) }
             .windowToolbarStyle(.unified)
             .windowResizability(.contentMinSize).defaultSize(width: 1280, height: 800)
-            .commands {
-                CommandGroup(after: .newItem) {
-                    Button(navigation.selection == 0 ? "导入媒体…" : "选择音频…") { navigation.importCurrent() }
-                        .keyboardShortcut("o", modifiers: .command).disabled(navigation.selection == 0 ? !model.canImport : !ai.canChooseSource)
-                    Button(navigation.selection == 0 ? "导出所选区间…" : "开始分离") { navigation.submitCurrent() }
-                        .keyboardShortcut(.return, modifiers: .command).disabled(navigation.selection == 0 ? !model.canExport : !ai.canStart)
-                    if navigation.selection == 1 {
-                        Button("导出两条音轨…") {
-                            guard WorkspaceNavigation.acceptsCommand else { return }
-                            Task { await ai.exportResult() }
-                        }.keyboardShortcut("e", modifiers: [.command, .shift]).disabled(!ai.canExport)
-                    }
-                }
+            .commands { WorkspaceCommands() }
+    }
+}
+
+// Observe command availability within the menu hierarchy so it follows
+// workspace changes even while the application's scene identity is stable.
+private struct WorkspaceCommands: Commands {
+    @FocusedValue(\.workspaceCommands) private var state
+    private var navigation: WorkspaceNavigation { .shared }
+    private var model: WorkspaceModel { .shared }
+    private var audio: Bool { state?.audio == true }
+    var body: some Commands {
+        CommandGroup(after: .toolbar) {
+            Button("剪辑与转码") { navigation.show(0) }.keyboardShortcut("1")
+            Button("音源分离") { navigation.show(1) }.keyboardShortcut("2")
+            Divider()
+            Button(state?.inspector == true ? "隐藏检查器" : "显示检查器") {
+                if WorkspaceNavigation.acceptsCommand { navigation.inspector.toggle() }
+            }.keyboardShortcut("i", modifiers: [.command, .option])
+                .disabled(state?.hasInspector != true)
+            Button("任务详情…") {
+                if WorkspaceNavigation.acceptsCommand { navigation.tasksPresented = true }
+            }.keyboardShortcut("j")
+            Button("媒体组件…") {
+                if WorkspaceNavigation.acceptsCommand { navigation.toolsPresented = true }
             }
+        }
+        CommandMenu("剪辑") {
+            Button("设为入点") {
+                if WorkspaceNavigation.acceptsCommand { model.setInPoint() }
+            }.keyboardShortcut("[", modifiers: [.command, .option])
+                .disabled(state?.canMark != true)
+            Button("设为出点") {
+                if WorkspaceNavigation.acceptsCommand { model.setOutPoint() }
+            }.keyboardShortcut("]", modifiers: [.command, .option])
+                .disabled(state?.canMark != true)
+            Button("重置区间") {
+                if WorkspaceNavigation.acceptsCommand { model.resetRange() }
+            }.keyboardShortcut("r", modifiers: [.command, .shift])
+                .disabled(state?.canEdit != true)
+        }
+        CommandGroup(after: .newItem) {
+            Button(!audio ? "导入媒体…" : "选择音频…") { navigation.importCurrent() }
+                .keyboardShortcut("o", modifiers: .command).disabled(state?.canImport != true)
+            Button(!audio ? "导出所选区间…" : "开始分离") { navigation.submitCurrent() }
+                .keyboardShortcut(.return, modifiers: .command).disabled(state?.canSubmit != true)
+            if !audio {
+                Button("批量导出已勾选的视频…") {
+                    if WorkspaceNavigation.acceptsCommand { model.chooseBatchOutput() }
+                }.keyboardShortcut(.return, modifiers: [.command, .shift]).disabled(state?.canBatch != true)
+            } else {
+                Button("导出两条音轨…") {
+                    guard WorkspaceNavigation.acceptsCommand else { return }
+                    Task { await AISeparationModel.shared.exportResult() }
+                }.keyboardShortcut("e", modifiers: [.command, .shift]).disabled(state?.canExportAudio != true)
+            }
+        }
     }
 }
 @main struct EntryPoint {

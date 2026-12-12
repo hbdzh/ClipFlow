@@ -59,7 +59,7 @@ def components(bundle):
 
 def main():
     parser = argparse.ArgumentParser(description='构建并运行 ClipFlow macOS 视觉样板或完整开发版')
-    parser.add_argument('mode', nargs='?', choices=('prototype', 'full'), default='prototype')
+    parser.add_argument('mode', nargs='?', choices=('prototype', 'full'), default='full')
     parser.add_argument('--components-app', type=Path, default=DEFAULT_COMPONENTS,
                         help='full 模式复用组件的开发 App（不会修改）')
     parser.add_argument('--build-only', action='store_true', help='只构建，不启动')

@@ -33,8 +33,8 @@ pub(crate) fn rate(media: &Media) -> Result<Rational, MediaError> {
     Ok(rate)
 }
 
-pub(crate) fn supported(media: &Media) -> Result<Rational, MediaError> {
-    if !media.core003_display_metadata_supported || media.duration_us > 600_000_000 {
+fn layout(media: &Media, window: bool) -> Result<(), MediaError> {
+    if !media.core003_display_metadata_supported || (!window && media.duration_us > 600_000_000) {
         return Err(unsupported());
     }
     let video = media
@@ -52,7 +52,8 @@ pub(crate) fn supported(media: &Media) -> Result<Rational, MediaError> {
         || height % 2 != 0
         || width.max(height) > 1920
         || width.min(height) > 1080
-        || video["sample_aspect_ratio"].as_str() != Some("1:1")
+        || (video["sample_aspect_ratio"].as_str() != Some("1:1")
+            && !(window && video["sample_aspect_ratio"].is_null()))
         || video["field_order"]
             .as_str()
             .is_some_and(|s| !matches!(s, "progressive" | "unknown"))
@@ -86,6 +87,19 @@ pub(crate) fn supported(media: &Media) -> Result<Rational, MediaError> {
             return Err(unsupported());
         }
     }
+    Ok(())
+}
+
+pub(crate) fn copy_layout(media: &Media, window: bool) -> Result<(), MediaError> {
+    if window {
+        layout(media, true)
+    } else {
+        supported(media).map(|_| ())
+    }
+}
+
+pub(crate) fn supported(media: &Media) -> Result<Rational, MediaError> {
+    layout(media, false)?;
     let rate = rate(media)?;
     validate_cfr(
         &media

@@ -24,6 +24,7 @@ enum StemWaveforms {
               let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8192) else {
             throw CheckFailure(message: "音轨格式或时长不支持生成波形。")
         }
+        let channelCount = Int(format.channelCount)
         let count = 512
         var values = [Float](repeating: 0, count: count)
         var position: Int64 = 0
@@ -33,16 +34,27 @@ enum StemWaveforms {
             guard ContinuousClock.now < deadline else { throw CheckFailure(message: "音轨波形读取超时。") }
             try file.read(into: buffer, frameCount: AVAudioFrameCount(min(Int64(buffer.frameCapacity), length - position)))
             let frames = Int(buffer.frameLength)
-            guard frames > 0, let channels = buffer.floatChannelData else {
+            guard frames > 0, Int64(frames) <= length - position, let channels = buffer.floatChannelData else {
                 throw CheckFailure(message: "音轨波形读取未完成。")
             }
-            for frame in 0..<frames {
-                let bin = min(count - 1, Int(((position + Int64(frame)) * Int64(count)) / length))
-                for channel in 0..<Int(format.channelCount) {
-                    let sample = channels[channel][frame]
-                    guard sample.isFinite else { throw CheckFailure(message: "音轨包含无效采样，无法显示波形。") }
-                    values[bin] = max(values[bin], min(abs(sample), 1))
+            // A bin may span buffers. Compute its exclusive frame boundary
+            // once, then take the maximum over each contiguous channel slice.
+            var first = 0
+            while first < frames {
+                let bin = Int((position + Int64(first)) * Int64(count) / length)
+                let limit = (Int64(bin + 1) * length + Int64(count - 1)) / Int64(count)
+                let end = min(frames, Int(limit - position))
+                var peak = values[bin]
+                for channel in 0..<channelCount {
+                    let samples = channels[channel]
+                    for frame in first..<end {
+                        let sample = samples[frame]
+                        guard sample.isFinite else { throw CheckFailure(message: "音轨包含无效采样，无法显示波形。") }
+                        peak = max(peak, abs(sample))
+                    }
                 }
+                values[bin] = min(peak, 1)
+                first = end
             }
             position += Int64(frames)
         }

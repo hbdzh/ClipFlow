@@ -192,7 +192,7 @@ fn execute(args: &HashMap<String, PathBuf>) -> Res<usize> {
         || spec.sample_rate != 44100
         || spec.bits_per_sample != 32
         || spec.sample_format != SampleFormat::Float
-        || !(2049..=44100 * 600).contains(&n)
+        || !(2049..=44100 * 3600).contains(&n)
     {
         return Err("unsupported input".into());
     }

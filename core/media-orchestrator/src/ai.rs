@@ -23,9 +23,17 @@ use std::{
 const WORKER_SHA: &str = "3277106ef4b6bcb583ad7b08a0aab2dcf8fb687c9de74539715592efa4657e0d";
 const MODEL_SHA: &str = "f27742bb52b24cb039614dc76d0764e279df3eb2a9d6daa82c6daee3369ec747";
 const MIN_FRAMES: u64 = 2049;
-const MAX_FRAMES: u64 = 26_460_000;
+const NATIVE_SECONDS: u64 = 3600;
+const PYTHON_SECONDS: u64 = 600;
+
+fn duration_limit(worker: &AiWorker) -> u64 {
+    match worker {
+        AiWorker::Native { .. } => NATIVE_SECONDS,
+        AiWorker::Python { .. } => PYTHON_SECONDS,
+    }
+}
 const FLOOR: u64 = 64 * 1024 * 1024;
-const FORMAT_MAX_FRAMES: u64 = 48_000 * 601;
+
 static RESERVED: AtomicBool = AtomicBool::new(false);
 static QUARANTINED: AtomicBool = AtomicBool::new(false);
 
@@ -227,12 +235,13 @@ fn le32(a: &[u8]) -> u32 {
 /// Strict bounded 44.1 kHz stereo 32-bit IEEE float WAV reader; scans every
 /// PCM sample rather than trusting a file header or worker self-report.
 fn wav(
+    max_frames: u64,
     path: &Path,
     peak_bounded: bool,
     cancel: Option<&AtomicBool>,
     deadline: Option<Instant>,
 ) -> Result<u64, MediaError> {
-    let frames = wav_format(path, 44100, 2, MAX_FRAMES, peak_bounded, cancel, deadline)?;
+    let frames = wav_format(path, 44100, 2, max_frames, peak_bounded, cancel, deadline)?;
     if frames < MIN_FRAMES {
         return Err(err(
             "WAV_DURATION_UNSUPPORTED",
@@ -411,6 +420,7 @@ struct Snapshot {
 
 #[derive(Clone)]
 struct Conversion {
+    seconds: u64,
     ffmpeg: PathBuf,
     ffprobe: PathBuf,
     ffmpeg_identity: fs::Metadata,
@@ -449,7 +459,7 @@ fn inspect_conversion(
         "-format_whitelist",
         "wav,flac,mp3,mov",
         "-show_entries",
-        "stream=codec_type,codec_name,profile,sample_rate,channels,channel_layout:format=format_name",
+        "stream=codec_type,codec_name,profile,sample_rate,channels,channel_layout:format=format_name,duration",
         "-of",
         "json",
     ]
@@ -512,7 +522,21 @@ fn inspect_conversion(
             "The audio encoding, rate or channels are unsupported.",
         ));
     }
+    // The container is only a budget hint. Decode one extra second to detect
+    // underreported lengths, then enforce the bound on actual PCM samples.
+    let limit = duration_limit(
+        &config
+            .ai_backend
+            .as_ref()
+            .ok_or_else(|| err("DEPENDENCY_MISSING", "AI backend is unavailable."))?
+            .worker,
+    );
+    let seconds = value["format"]["duration"]
+        .as_str()
+        .and_then(|v| v.split('.').next()?.parse::<u64>().ok())
+        .map_or(limit, |n| n.saturating_add(2).clamp(PYTHON_SECONDS, limit));
     Ok(Conversion {
+        seconds,
         ffmpeg: config.ffmpeg.clone(),
         ffprobe: config.ffprobe.clone(),
         ffmpeg_identity,
@@ -662,6 +686,8 @@ fn normalize(
         .conversion
         .as_ref()
         .ok_or_else(|| err("PROCESS_FAILED", "Audio conversion is unavailable."))?;
+    let max_frames = c.seconds * 44100;
+    let format_max_frames = (c.seconds + 1) * 48000;
     let native = root.join("decoded-native.wav");
     let provisional = root.join("normalized-provisional.wav");
     let normalized = root.join("normalized.wav");
@@ -692,13 +718,10 @@ fn normalize(
                 a.push("-af".into());
                 a.push(filter.into());
             }
-            if limit {
-                a.extend(["-t", "601"].into_iter().map(OsString::from));
-            }
             let max_bytes = if limit {
-                FORMAT_MAX_FRAMES * 8 + 1024 * 1024
+                format_max_frames * 8 + 1024 * 1024
             } else {
-                (MAX_FRAMES + 2) * 8 + 1024 * 1024
+                (max_frames + 2) * 8 + 1024 * 1024
             };
             a.push("-fs".into());
             a.push(max_bytes.to_string().into());
@@ -712,14 +735,24 @@ fn normalize(
         };
     ffmpeg_run(
         &c.ffmpeg,
-        args(&snapshot.source, &native, None, true),
+        // Count decoded samples, not elapsed timestamps: a gap in a
+        // recording must not end the decode before the sample budget.
+        args(
+            &snapshot.source,
+            &native,
+            Some(format!(
+                "atrim=end_sample={}",
+                (c.seconds + 1) * u64::from(c.sample_rate)
+            )),
+            true,
+        ),
         deadline,
         cancel,
     )?;
     let len = fs::metadata(&native)
         .map_err(|_| err("INVALID_INPUT", "The decoded audio is unavailable."))?
         .len();
-    if len >= FORMAT_MAX_FRAMES * 8 + 1024 * 1024 - 16 * 1024 {
+    if len >= format_max_frames * 8 + 1024 * 1024 - 16 * 1024 {
         return Err(err(
             "RESOURCE_LIMIT",
             "The decoded audio exceeded its storage limit.",
@@ -730,14 +763,14 @@ fn normalize(
         &native,
         c.sample_rate,
         c.channels,
-        FORMAT_MAX_FRAMES,
+        format_max_frames,
         true,
         Some(cancel),
         Some(deadline),
     )?;
     let expected =
         (source_frames * 44100 + u64::from(c.sample_rate) / 2) / u64::from(c.sample_rate);
-    if !(MIN_FRAMES..=MAX_FRAMES).contains(&expected) {
+    if !(MIN_FRAMES..=max_frames).contains(&expected) {
         return Err(err(
             "UNSUPPORTED_FORMAT",
             "The audio duration is unsupported.",
@@ -757,7 +790,7 @@ fn normalize(
     let len = fs::metadata(&provisional)
         .map_err(|_| err("INVALID_INPUT", "The converted audio is unavailable."))?
         .len();
-    if len >= (MAX_FRAMES + 2) * 8 + 1024 * 1024 - 16 * 1024 {
+    if len >= (max_frames + 2) * 8 + 1024 * 1024 - 16 * 1024 {
         return Err(err(
             "RESOURCE_LIMIT",
             "The converted audio exceeded its storage limit.",
@@ -767,7 +800,7 @@ fn normalize(
         &provisional,
         44100,
         2,
-        MAX_FRAMES + 2,
+        max_frames + 2,
         true,
         Some(cancel),
         Some(deadline),
@@ -790,13 +823,13 @@ fn normalize(
     let len = fs::metadata(&normalized)
         .map_err(|_| err("INVALID_INPUT", "The converted audio is unavailable."))?
         .len();
-    if len >= (MAX_FRAMES + 2) * 8 + 1024 * 1024 - 16 * 1024 {
+    if len >= (max_frames + 2) * 8 + 1024 * 1024 - 16 * 1024 {
         return Err(err(
             "RESOURCE_LIMIT",
             "The converted audio exceeded its storage limit.",
         ));
     }
-    if wav(&normalized, true, Some(cancel), Some(deadline))? != expected {
+    if wav(max_frames, &normalized, true, Some(cancel), Some(deadline))? != expected {
         return Err(err(
             "OUTPUT_VALIDATION_FAILED",
             "Audio normalization has an incorrect duration.",
@@ -893,25 +926,27 @@ impl AiPlan {
         }
         let (source_file, source_meta) = regular(source)
             .map_err(|_| err("INVALID_INPUT", "The source is unavailable or unsupported."))?;
-        let (frames, conversion) = match wav(source, true, None, Some(preflight_deadline)) {
-            Ok(frames) => (frames, None),
-            Err(e) if e.code == "WAV_DURATION_UNSUPPORTED" => {
-                return Err(err(
-                    "UNSUPPORTED_FORMAT",
-                    "The WAV duration is unsupported.",
-                ));
-            }
-            Err(e) if e.code == "UNSUPPORTED_FORMAT" => {
-                if source_meta.len() > 512 * 1024 * 1024 {
-                    return Err(err("RESOURCE_LIMIT", "The audio input is too large."));
+        let max_frames = duration_limit(&a.worker) * 44100;
+        let (frames, conversion) =
+            match wav(max_frames, source, true, None, Some(preflight_deadline)) {
+                Ok(frames) => (frames, None),
+                Err(e) if e.code == "WAV_DURATION_UNSUPPORTED" => {
+                    return Err(err(
+                        "UNSUPPORTED_FORMAT",
+                        "The WAV duration is unsupported.",
+                    ));
                 }
-                (
-                    0,
-                    Some(inspect_conversion(config, source, preflight_deadline)?),
-                )
-            }
-            Err(e) => return Err(e),
-        };
+                Err(e) if e.code == "UNSUPPORTED_FORMAT" => {
+                    if source_meta.len() > (512 * 1024 * 1024).max(max_frames * 8 + 1048576) {
+                        return Err(err("RESOURCE_LIMIT", "The audio input is too large."));
+                    }
+                    (
+                        0,
+                        Some(inspect_conversion(config, source, preflight_deadline)?),
+                    )
+                }
+                Err(e) => return Err(e),
+            };
         let worker_meta = match &a.worker {
             AiWorker::Python { script, .. } => regular(script)
                 .map(|(_, metadata)| metadata)
@@ -1015,15 +1050,11 @@ impl AiPlan {
         let lease = Arc::new(Lease {
             poisoned: AtomicBool::new(false),
         });
-        let budget_frames = if conversion.is_some() {
-            MAX_FRAMES
-        } else {
-            frames
-        };
+        let budget_frames = conversion.as_ref().map_or(frames, |c| c.seconds * 44100);
         let features = (budget_frames / 1024 + 1).saturating_mul(512 * 4 * 4);
         let outputs = budget_frames.saturating_mul(8).saturating_mul(2);
-        let intermediates = if conversion.is_some() {
-            FORMAT_MAX_FRAMES * 8 + MAX_FRAMES * 8 * 2 + 3 * 1024 * 1024
+        let intermediates = if let Some(c) = &conversion {
+            (c.seconds + 1) * 48000 * 8 + budget_frames * 8 * 2 + 3 * 1024 * 1024
         } else {
             0
         };
@@ -1194,6 +1225,7 @@ impl AiPlan {
             }
             for name in ["vocals.wav", "accompaniment.wav"] {
                 if wav(
+                    frames,
                     &tx.staging().join(name),
                     false,
                     Some(cancel),
@@ -1290,6 +1322,22 @@ impl AiReady {
 #[cfg(test)]
 mod native_error_tests {
     use super::*;
+
+    #[test]
+    fn duration_limits_follow_the_selected_worker() {
+        let native = AiWorker::Native {
+            executable: PathBuf::new(),
+            graphs: PathBuf::new(),
+            runtime: PathBuf::new(),
+        };
+        let python = AiWorker::Python {
+            python: PathBuf::new(),
+            script: PathBuf::new(),
+        };
+        assert_eq!(duration_limit(&native) * 44100, 158_760_000);
+        assert_eq!(duration_limit(&python) * 44100, 26_460_000);
+        assert!((duration_limit(&native) + 1) * 48000 * 8 + 4096 < u64::from(u32::MAX));
+    }
 
     #[test]
     fn native_storage_failure_requires_both_fixed_status_and_response() {

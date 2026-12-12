@@ -17,6 +17,7 @@ mod files;
 mod media;
 mod process;
 mod quality;
+mod recording;
 mod references;
 mod scope;
 mod time;
@@ -132,6 +133,8 @@ pub fn backend_capabilities(config: &BackendConfig) -> Value {
             "mix_stems_v1":{"available":mix_available,"reason":if !config.mix_stems_enabled {"explicit_opt_in_required"} else if !available {reason} else {mix_check.as_ref().and_then(|r|r.as_ref().err()).map_or("available",|e|e.code)}},
             "video_transform_v1":{"available":accurate_available && config.core004_enabled && config.video_transform_enabled,"reason":if !config.video_transform_enabled {"explicit_opt_in_required"} else if !config.core004_enabled {"core004_not_enabled"} else {accurate_reason},"requires_transcode":true},
             "storage_preview":{"available":available && config.core004_enabled,"reason":if config.core004_enabled {reason}else{"core004_not_enabled"}},
+            "packet_copy_v1":{"available":available && config.long_copy_enabled},
+            "long_copy_v1":{"available":available && config.long_copy_enabled,"range_limit":"source_duration"},
             "trim_stream_copy_v1":{"available":available && config.core003_enabled,"reason":if config.core003_enabled {reason} else {"core003_not_enabled"},"profile":"mp4_h264_copy_v1"},
             "accurate_reencode":{"available":accurate_available,"reason":accurate_reason,"profile":"mp4_h264_standard_v1"},"transcode":{"available":accurate_available && config.core004_enabled,"reason":if config.core004_enabled {accurate_reason}else{"core004_not_enabled"},"profiles":["mp4_h264_standard_v1","mp4_h264_720p_v1"]},"batch_queue":{"available":available && config.core004_enabled,"reason":if config.core004_enabled {reason}else{"core004_not_enabled"}},"ai_separation":{"available":false,"reason":"not_implemented"},"mock_job":{"available":true}
         },
@@ -174,12 +177,14 @@ pub fn execute(
             "Backend cleanup remains unconfirmed until process restart.",
         ));
     }
-    if matches!(
-        request,
-        MediaRequest::Transcode { .. }
-            | MediaRequest::PrepareAudioPreview { .. }
-            | MediaRequest::MixStems { .. }
-    ) {
+    if config.long_copy_enabled
+        || matches!(
+            request,
+            MediaRequest::Transcode { .. }
+                | MediaRequest::PrepareAudioPreview { .. }
+                | MediaRequest::MixStems { .. }
+        )
+    {
         let prepared = preflight(config, request, cancel)?;
         return execute_prepared(config, &prepared, cancel);
     }
@@ -251,15 +256,17 @@ pub fn execute(
             TrimStrategy::AccurateReencode => {
                 accurate::execute(&context, &source, destination, media, *start_us, *end_us)
             }
-            TrimStrategy::StreamCopy | TrimStrategy::StreamCopyV1 => trim::execute(
-                &context,
-                &source,
-                destination,
-                media,
-                *start_us,
-                *end_us,
-                *strategy == TrimStrategy::StreamCopyV1,
-            ),
+            TrimStrategy::StreamCopy | TrimStrategy::StreamCopyV1 | TrimStrategy::PacketCopyV1 => {
+                trim::execute(
+                    &context,
+                    &source,
+                    destination,
+                    media,
+                    *start_us,
+                    *end_us,
+                    *strategy,
+                )
+            }
         },
     }
 }

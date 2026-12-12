@@ -12,7 +12,8 @@ struct WorkspaceAsset: Identifiable, Sendable {
     var mode: ExportStrategy
     var audioSelection: AudioSelection = .all
     var videoTransform: VideoTransform = .identity
-    var includedInBatch = true
+    var canJoinBatch: Bool { info?.streams.contains { $0.codecType == "video" } == true }
+    var includedInBatch = false
 }
 struct ExportDraft: Codable, Sendable {
     let assetId: UUID
@@ -21,6 +22,7 @@ struct ExportDraft: Codable, Sendable {
     let range: MediaRange
     let mode: ExportStrategy
     let configuration: BackendConfiguration
+    var packetCheck: Bool?
     var audioSelection: AudioSelection = .all
     var expectedAudioIndices: [Int]?
     var videoTransform: VideoTransform?
@@ -124,5 +126,27 @@ final class RecentTaskStore {
                                    relativeTo: nil, bookmarkDataIsStale: &stale), !stale { return url }
         }
         return nil
+    }
+}
+
+extension ExportStrategy {
+    var filenameSuffix: String {
+        switch self {
+        case .legacyStreamCopy, .streamCopyV1: "-快速片段.mp4"
+        case .accurateReencode: "-精确片段.mp4"
+        case .transcodeStandard: "-标准转码.mp4"
+        case .transcode720p: "-720p.mp4"
+        }
+    }
+}
+
+extension WorkspaceTask {
+    var rangeDeviation: String? {
+        guard state == "succeeded", let actualRange else { return nil }
+        let (start, startOverflow) = actualRange.startUs.subtractingReportingOverflow(requestedRange.startUs)
+        let (end, endOverflow) = actualRange.endUs.subtractingReportingOverflow(requestedRange.endUs)
+        guard !startOverflow, !endOverflow else { return nil }
+        func signed(_ value: Int64) -> String { (value >= 0 ? "+" : "") + timeText(value) }
+        return "入点 \(signed(start)) 秒  ·  出点 \(signed(end)) 秒"
     }
 }

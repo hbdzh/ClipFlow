@@ -11,6 +11,7 @@ fn transform_is_rejected_before_source_access_without_explicit_opt_in() {
         core004_enabled: true,
         video_transform_enabled: false,
         mix_stems_enabled: false,
+        long_copy_enabled: false,
         transcode_timeout_ms: 600000,
         max_output_bytes: 8 * 1024 * 1024,
         ai_backend: None,

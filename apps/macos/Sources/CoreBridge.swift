@@ -22,7 +22,7 @@ struct CoreCapabilities: Codable, Sendable {
     let features: [String: CoreFeature]
     let mediaBackend: MediaBackend
 }
-struct JobFailure: Codable, Sendable { let code: String; let message: String }
+struct JobFailure: Codable, Equatable, Sendable { let code: String; let message: String }
 struct MediaStream: Codable, Sendable {
     let index: Int
     let codecType: String
@@ -46,12 +46,13 @@ struct MediaInfo: Codable, Sendable {
     let videoCfrRate: String?
     let durationUs: Int64
     let videoFrameCount: Int?
+    var longCopyMaxRangeUs: Int64? = nil
     let trimDisplayMetadataSupported: Bool?
     let core003DisplayMetadataSupported: Bool?
     let streams: [MediaStream]
     var isAudioOnly: Bool { mediaKind == "audio" && !streams.contains(where: { $0.codecType == "video" }) }
 }
-struct MediaRange: Codable, Sendable {
+struct MediaRange: Codable, Equatable, Sendable {
     let startUs: Int64
     let endUs: Int64
 }
@@ -139,6 +140,9 @@ struct OutputValidation: Codable, Sendable {
     let packetTimestampToleranceUs: Int64?
     let audioVideoEndDifferenceUs: Int64?
     let core003ScopeVerified: Bool?
+    var edgesDecoded: Bool? = nil
+    var verifiedVideoPackets: Int? = nil
+    var longCopyScopeVerified: Bool? = nil
     // Accurate output supplies a different set of content/time evidence.
     let decodedPresentationPtsMonotonic: Bool?
     let verifiedOutputPacketCount: Int?
@@ -150,20 +154,23 @@ struct OutputValidation: Codable, Sendable {
 
     func hasRequiredEvidence(for strategy: ExportStrategy) -> Bool {
         guard (strategy.transcodePreset != nil ? allSelectedStreamsRetained == true : allStreamsRetained),
-              verifiedVideoFrames > 0, decodeAllStreams,
               packetDtsMonotonic, sourceIdentityUnchanged else { return false }
         if strategy.isReencoded {
             // Presence is mandatory; numeric media acceptance remains in Core.
-            return decodedPresentationPtsMonotonic == true
+            return verifiedVideoFrames > 0 && decodeAllStreams && decodedPresentationPtsMonotonic == true
                 && (verifiedOutputPacketCount ?? 0) > 0
                 && videoTimestampToleranceUs != nil && audioMappingMaximumErrorUs != nil
                 && videoQuality?.comparedFrames == verifiedVideoFrames
                 && audioBandlimitedContent != nil && fullColourFidelityVerified != nil
         }
-        return completeSourceFrameSequence == true && compressedPacketPayloadsFromSource == true
+        let full = verifiedVideoFrames > 0 && decodeAllStreams && completeSourceFrameSequence == true
+        let packets = strategy == .streamCopyV1 && longCopyScopeVerified == true
+            && edgesDecoded == true && (verifiedVideoPackets ?? 0) > 0
+            && verifiedVideoFrames == 0 && !decodeAllStreams && completeSourceFrameSequence == false
+        return (full || packets) && compressedPacketPayloadsFromSource == true
             && allStreamPacketSequencesContiguous == true && sourceRelativePacketTimestamps == true
             && packetTimestampToleranceUs != nil && audioVideoEndDifferenceUs != nil
-            && (strategy != .streamCopyV1 || core003ScopeVerified == true)
+            && (strategy != .streamCopyV1 || ((core003ScopeVerified == true) != (longCopyScopeVerified == true)))
     }
 }
 struct AudioPreviewValidation: Codable, Sendable {
@@ -275,6 +282,7 @@ struct BackendConfiguration: Codable, Equatable, Sendable {
     let core004Enabled: Bool
     let videoTransformEnabled: Bool?
     let mixStemsEnabled: Bool?
+    var longCopyEnabled: Bool?
     let transcodeTimeoutMs: UInt64
     let aiBackend: AIBackendConfiguration?
     init(ffmpeg: String, ffprobe: String, timeoutMs: UInt64, maxOutputBytes: UInt64,
@@ -290,7 +298,7 @@ struct BackendConfiguration: Codable, Equatable, Sendable {
     }
     enum CodingKeys: String, CodingKey {
         case ffmpeg, ffprobe, timeoutMs, maxOutputBytes, core003Enabled, accurateReencodeTimeoutMs
-        case core004Enabled, videoTransformEnabled, mixStemsEnabled, transcodeTimeoutMs, aiBackend
+        case core004Enabled, videoTransformEnabled, mixStemsEnabled, longCopyEnabled, transcodeTimeoutMs, aiBackend
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -301,6 +309,7 @@ struct BackendConfiguration: Codable, Equatable, Sendable {
         accurateReencodeTimeoutMs = try c.decodeIfPresent(UInt64.self, forKey: .accurateReencodeTimeoutMs) ?? 600000
         core004Enabled = try c.decodeIfPresent(Bool.self, forKey: .core004Enabled) ?? false
         videoTransformEnabled = try c.decodeIfPresent(Bool.self, forKey: .videoTransformEnabled)
+        longCopyEnabled = try c.decodeIfPresent(Bool.self, forKey: .longCopyEnabled)
         mixStemsEnabled = try c.decodeIfPresent(Bool.self, forKey: .mixStemsEnabled)
         transcodeTimeoutMs = try c.decodeIfPresent(UInt64.self, forKey: .transcodeTimeoutMs) ?? 600000
         aiBackend = try c.decodeIfPresent(AIBackendConfiguration.self, forKey: .aiBackend)
@@ -320,6 +329,7 @@ struct BackendConfiguration: Codable, Equatable, Sendable {
             try c.encode(transcodeTimeoutMs, forKey: .transcodeTimeoutMs)
         }
         try c.encodeIfPresent(videoTransformEnabled, forKey: .videoTransformEnabled)
+        try c.encodeIfPresent(longCopyEnabled, forKey: .longCopyEnabled)
         try c.encodeIfPresent(mixStemsEnabled, forKey: .mixStemsEnabled)
         try c.encodeIfPresent(aiBackend, forKey: .aiBackend)
     }
@@ -342,7 +352,7 @@ struct BackendConfiguration: Codable, Equatable, Sendable {
                     core004Enabled: core004Enabled,
                     videoTransformEnabled: core004Enabled && environment["MEDIASTUDIO_VIDEO_TRANSFORM_DEVELOPMENT"] == "1" ? true : nil,
                     transcodeTimeoutMs: core004Enabled
-                        ? UInt64(environment["MEDIASTUDIO_TRANSCODE_TIMEOUT_MS"] ?? "600000") ?? 0 : 600000)
+                        ? UInt64(environment["MEDIASTUDIO_TRANSCODE_TIMEOUT_MS"] ?? "7200000") ?? 0 : 600000)
     }
 }
 private struct EngineConfiguration: Encodable {

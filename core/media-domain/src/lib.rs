@@ -64,6 +64,7 @@ pub struct BackendConfig {
     pub core004_enabled: bool,
     pub video_transform_enabled: bool,
     pub mix_stems_enabled: bool,
+    pub long_copy_enabled: bool,
     pub transcode_timeout_ms: u64,
     pub max_output_bytes: usize,
     pub ai_backend: Option<AiBackendConfig>,
@@ -154,6 +155,7 @@ pub enum QueueCommand {
 pub enum TrimStrategy {
     StreamCopy,
     StreamCopyV1,
+    PacketCopyV1,
     AccurateReencode,
 }
 
@@ -296,6 +298,7 @@ fn parse_backend(value: &Value) -> Result<BackendConfig, CoreError> {
             "core004_enabled",
             "video_transform_enabled",
             "mix_stems_enabled",
+            "long_copy_enabled",
             "transcode_timeout_ms",
             "max_output_bytes",
             "ai_backend",
@@ -336,6 +339,10 @@ fn parse_backend(value: &Value) -> Result<BackendConfig, CoreError> {
         None => false,
         Some(value) => value.as_bool().ok_or(CoreError::InvalidArgument)?,
     };
+    let long_copy_enabled = match map.get("long_copy_enabled") {
+        None => false,
+        Some(v) => v.as_bool().ok_or(CoreError::InvalidArgument)?,
+    };
     let mix_stems_enabled = match map.get("mix_stems_enabled") {
         None => false,
         Some(v) => v.as_bool().ok_or(CoreError::InvalidArgument)?,
@@ -345,7 +352,7 @@ fn parse_backend(value: &Value) -> Result<BackendConfig, CoreError> {
         Some(v) => v.as_u64().ok_or(CoreError::InvalidArgument)?,
     };
     if (core004_enabled && !core003_enabled)
-        || ((video_transform_enabled || mix_stems_enabled) && !core004_enabled)
+        || ((video_transform_enabled || mix_stems_enabled || long_copy_enabled) && !core004_enabled)
     {
         return Err(CoreError::InvalidArgument);
     }
@@ -369,6 +376,7 @@ fn parse_backend(value: &Value) -> Result<BackendConfig, CoreError> {
         core004_enabled,
         video_transform_enabled,
         mix_stems_enabled,
+        long_copy_enabled,
         transcode_timeout_ms,
         max_output_bytes: max_output_bytes as usize,
         ai_backend,
@@ -701,6 +709,7 @@ pub fn parse_request_with_ai(input: &[u8], ai_enabled: bool) -> Result<Request, 
                     "profile",
                     "stream_selection",
                     "allow_reencode_fallback",
+                    "copy_validation",
                 ],
             )?;
             if map.get("stream_selection").and_then(Value::as_str) != Some("all_supported")
@@ -708,11 +717,22 @@ pub fn parse_request_with_ai(input: &[u8], ai_enabled: bool) -> Result<Request, 
             {
                 return Err(CoreError::InvalidArgument);
             }
+            if map.contains_key("copy_validation")
+                && (map["copy_validation"] != "packets_v1"
+                    || map.get("strategy").and_then(Value::as_str) != Some("stream_copy")
+                    || map.get("profile").and_then(Value::as_str) != Some(STREAM_COPY_V1_PROFILE))
+            {
+                return Err(CoreError::InvalidArgument);
+            }
             let strategy = match map.get("strategy").and_then(Value::as_str) {
                 Some("stream_copy") => match map.get("profile") {
                     None => TrimStrategy::StreamCopy,
                     Some(Value::String(profile)) if profile == STREAM_COPY_V1_PROFILE => {
-                        TrimStrategy::StreamCopyV1
+                        if map.contains_key("copy_validation") {
+                            TrimStrategy::PacketCopyV1
+                        } else {
+                            TrimStrategy::StreamCopyV1
+                        }
                     }
                     _ => return Err(CoreError::InvalidArgument),
                 },
